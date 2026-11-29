@@ -776,6 +776,19 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // setup log directly from params.verbosity: see tools/cli/cli.cpp
     common_log_set_verbosity_thold(params.verbosity);
 
+    // F-053/t2400: make the content-redaction state explicit (default ON)
+    LOG_INF("log content = %s (LLAMA_LOG_NO_CONTENT)\n",
+            common_log_no_content() ? "redacted: length + short hash" : "echoed (legacy)");
+    // F-084a/t2416: and the per-line byte cap (0 = disabled, diagnosis only)
+    {
+        const size_t cap = common_log_max_line_bytes();
+        if (cap > 0) {
+            LOG_INF("log line cap = %zu bytes (…<truncated N bytes>; LLAMA_LOG_MAX_LINE_BYTES)\n", cap);
+        } else {
+            LOG_INF("log line cap = none (LLAMA_LOG_MAX_LINE_BYTES=0)\n");
+        }
+    }
+
     // config file applies first, so env variables and CLI arguments override it
     common_params_apply_system_config(params, ctx_arg.ex);
 

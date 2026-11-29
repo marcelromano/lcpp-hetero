@@ -259,7 +259,7 @@ struct parser_executor {
         if (pos + len < ctx.input.size()) {
             result += "...";
         }
-        return result;
+        return common_log_redact_content(result);
     }
 
     common_peg_parse_result operator()(const common_peg_epsilon_parser & /* p */) const {
@@ -312,7 +312,7 @@ struct parser_executor {
         for (size_t i = 0; i < p.children.size(); i++) {
             const auto & child_id = p.children[i];
             if (ctx.is_debug()) {
-                fprintf(stderr, "%sSEQ child %zu: %s\n", debug_indent().c_str(), i, arena.dump(child_id).c_str());
+                fprintf(stderr, "%sSEQ child %zu: %s\n", debug_indent().c_str(), i, common_log_redact_content(arena.dump(child_id)).c_str());
             }
             auto result = arena.parse(child_id, ctx, pos);
 
@@ -363,7 +363,7 @@ struct parser_executor {
         for (size_t i = 0; i < p.children.size(); i++) {
             const auto & child_id = p.children[i];
             if (ctx.is_debug()) {
-                fprintf(stderr, "%sCHOICE option %zu: %s\n", debug_indent().c_str(), i, arena.dump(child_id).c_str());
+                fprintf(stderr, "%sCHOICE option %zu: %s\n", debug_indent().c_str(), i, common_log_redact_content(arena.dump(child_id)).c_str());
             }
             auto result = arena.parse(child_id, ctx, pos);
             if (ctx.is_debug()) {
@@ -413,7 +413,7 @@ struct parser_executor {
             if (ctx.is_debug()) {
                 fprintf(stderr, "%sREPEAT iter %d: %s at %zu->%zu, nodes=%zu\n", debug_indent().c_str(), match_count,
                         common_peg_parse_result_type_name(result.type), result.start, result.end, result.nodes.size());
-                fprintf(stderr, "%sREPEAT CHILD: %s\n", debug_indent().c_str(), arena.dump(p.child).c_str());
+                fprintf(stderr, "%sREPEAT CHILD: %s\n", debug_indent().c_str(), common_log_redact_content(arena.dump(p.child)).c_str());
             }
 
             if (result.success()) {
@@ -779,7 +779,7 @@ struct parser_executor {
     common_peg_parse_result operator()(const common_peg_tag_parser & p) {
         // Parse the child
         if (ctx.is_debug()) {
-            fprintf(stderr, "%sTAG: %s\n", debug_indent().c_str(), p.tag.c_str());
+            fprintf(stderr, "%sTAG: %s\n", debug_indent().c_str(), common_log_redact_content(p.tag).c_str());
         }
         auto result = arena.parse(p.child, ctx, start_pos);
 

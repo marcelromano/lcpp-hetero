@@ -280,9 +280,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
                         // an empty schema means any object
                         schema["type"] = "object";
                     }
-                    SRV_DBG("JSON schema: %s\n", schema.dump(2).c_str());
+                    SRV_DBG("JSON schema: %s\n", common_log_redact_content(schema.dump(2)).c_str());
                     std::string grammar_str      = json_schema_to_grammar(schema);
-                    SRV_DBG("Converted grammar: %s\n", grammar_str.c_str());
+                    SRV_DBG("Converted grammar: %s\n", common_log_redact_content(grammar_str).c_str());
                     params.sampling.grammar      = {COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT, std::move(grammar_str)};
                 } catch (const std::exception & e) {
                     throw std::runtime_error(std::string("\"json_schema\": ") + e.what());
@@ -298,7 +298,7 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
                         // explicit grammar from the user (API field "grammar")
                         params.sampling.grammar = {COMMON_GRAMMAR_TYPE_USER, std::move(grammar_str)};
                     }
-                    SRV_DBG("Grammar (%s): %s\n", grammar_type.c_str(), common_grammar_value(params.sampling.grammar).c_str());
+                    SRV_DBG("Grammar (%s): %s\n", grammar_type.c_str(), common_log_redact_content(common_grammar_value(params.sampling.grammar)).c_str());
                 }
             }
         }));
@@ -521,7 +521,7 @@ task_params eval_llama_cmpl_schema(
     {
         auto budget = params.sampling.reasoning_budget_tokens;
         SRV_DBG("reasoning budget: tokens=%d, generation_prompt='%s', start=%zu toks, end=%zu seqs, forced=%zu toks\n",
-                budget, params.sampling.generation_prompt.c_str(),
+                budget, common_log_redact_content(params.sampling.generation_prompt).c_str(),
                 params.sampling.reasoning_budget_start.size(),
                 params.sampling.reasoning_budget_end.size(),
                 params.sampling.reasoning_budget_forced.size());

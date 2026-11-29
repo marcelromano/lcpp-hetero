@@ -6,7 +6,11 @@
 #include "mtmd.h"
 
 #include <array>
+#include <cctype>
 #include <climits>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstdarg>
 #include <cinttypes>
@@ -997,6 +1001,40 @@ static void mtmd_log_internal(enum ggml_log_level level, const char * format, ..
 #define LOG_WRN(...) mtmd_log_internal(GGML_LOG_LEVEL_WARN,  __VA_ARGS__)
 #define LOG_ERR(...) mtmd_log_internal(GGML_LOG_LEVEL_ERROR, __VA_ARGS__)
 #define LOG_CNT(...) mtmd_log_internal(GGML_LOG_LEVEL_CONT,  __VA_ARGS__)
+
+// --- log content redaction (F-053, t2411) --------------------------------------------------
+// libmtmd must NOT link against llama-common (see tools/mtmd/CMakeLists.txt), so this mirrors
+// common_log_redact_content(): same knob (LLAMA_LOG_NO_CONTENT, default ON) and same output
+// format "<len=N hash=XXXXXXXX...>". Used by the tokenizer log sites that print client/model
+// text (e.g. `add_text: <rendered chat prompt>`).
+inline bool mtmd_log_no_content() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("LLAMA_LOG_NO_CONTENT");
+        if (v == nullptr || *v == '\0') {
+            return true;
+        }
+        std::string s(v);
+        for (char & c : s) {
+            c = (char) std::tolower((unsigned char) c);
+        }
+        return !(s == "0" || s == "false" || s == "off" || s == "no");
+    }();
+    return enabled;
+}
+
+inline std::string mtmd_log_redact_content(const std::string & content) {
+    if (!mtmd_log_no_content()) {
+        return content;
+    }
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : content) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    char buf[80];
+    std::snprintf(buf, sizeof(buf), "<len=%zu hash=%016" PRIx64 ">", content.size(), h);
+    return std::string(buf);
+}
 
 //
 // cpp wrappers

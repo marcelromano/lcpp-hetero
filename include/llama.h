@@ -1184,6 +1184,9 @@ extern "C" {
     // This is automatically done when using one of the functions below to obtain the computation results
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
+    // Experimental C1: fence the departing slot generation before cancellation/reuse.
+    // No-op unless the context opted in to C1.
+    LLAMA_API void llama_c1_release_seq(struct llama_context * ctx, llama_seq_id seq_id);
 
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously

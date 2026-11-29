@@ -99,6 +99,10 @@ if (GGML_CUDA_NO_PEER_COPY)
     add_compile_definitions(GGML_CUDA_NO_PEER_COPY)
 endif()
 
+if (GGML_HIP_C1_HANDOFF)
+    target_compile_definitions(ggml-hip PRIVATE GGML_HIP_C1_HANDOFF)
+endif()
+
 if (GGML_HIP_GRAPHS)
     add_compile_definitions(GGML_HIP_GRAPHS)
 endif()

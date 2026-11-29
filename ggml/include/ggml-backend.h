@@ -356,6 +356,10 @@ extern "C" {
     GGML_API bool                 ggml_backend_sched_is_alloc(ggml_backend_sched_t sched);
     GGML_API bool                 ggml_backend_sched_rebind_alloc(ggml_backend_sched_t sched);
     GGML_API void                 ggml_backend_sched_free(ggml_backend_sched_t sched);
+    // Experimental: caller owns a private arena and fences it before reuse.
+    GGML_API void                 ggml_backend_sched_set_c1(ggml_backend_sched_t sched, bool enabled);
+    // Share only the producer scratch; reject reverse device handoffs in C1.
+    GGML_API ggml_backend_sched_t  ggml_backend_sched_clone_c1_producer(ggml_backend_sched_t src, int producer_id);
 
     // Initialize backend buffers from a measure graph
     GGML_API void                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);

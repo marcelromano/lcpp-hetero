@@ -3,6 +3,7 @@
 #include "server-http.h"
 #include "server-common.h"
 #include "ui.h"
+#include "hash/hash.h"
 
 #include <cpp-httplib/httplib.h>
 
@@ -54,6 +55,23 @@ server_http_context::~server_http_context() {
     }
 }
 
+// t2420 (F-078): a linha de 401 precisa ser atribuivel sem NUNCA imprimir o token.
+// Bounded in length and control characters so a hostile path/header cannot forge journal
+// lines or blow the line up (the t2416 line cap still applies on top of this).
+static std::string auth_log_field(const std::string & raw, size_t max_len = 160) {
+    std::string out;
+    out.reserve(std::min(raw.size(), max_len) + 3);
+    for (char c : raw) {
+        if (out.size() >= max_len) {
+            out += "...";
+            break;
+        }
+        const unsigned char u = (unsigned char) c;
+        out += (u >= 0x20 && u < 0x7f) ? c : '?';
+    }
+    return out;
+}
+
 static void log_server_request(const httplib::Request & req, const httplib::Response & res) {
     // skip logging requests that are regularly sent, to avoid log spam
     if (req.path == "/health"
@@ -70,8 +88,8 @@ static void log_server_request(const httplib::Request & req, const httplib::Resp
 
     SRV_TRC("done request: %s %s %s %d\n", req.method.c_str(), req.path.c_str(), req.remote_addr.c_str(), res.status);
 
-    SRV_DBG("request:  %s\n", req.body.c_str());
-    SRV_DBG("response: %s\n", res.body.c_str());
+    SRV_DBG("request:  %s\n", common_log_redact_content(req.body).c_str());
+    SRV_DBG("response: %s\n", common_log_redact_content(res.body).c_str());
 }
 
 static std::string ascii_lower(std::string s) {
@@ -386,7 +404,16 @@ bool server_http_context::init_listener(const common_params & params) {
             "application/json; charset=utf-8"
         );
 
-        SRV_WRN("%s", "unauthorized: Invalid API Key\n");
+        // t2420 (F-078): keep the historical prefix (journal greps and monitors depend on it)
+        // and append the peer, method+target and the sha256[:12] of the RECEIVED token. The
+        // token itself is never printed; `key_len` is the only size hint.
+        const std::string key_id = req_api_key.empty()
+            ? std::string("none")
+            : hash_sha256_hex(req_api_key.data(), req_api_key.size()).substr(0, 12);
+        const std::string req_target = auth_log_field(req.path == req.target ? req.path : req.target);
+        SRV_WRN("unauthorized: Invalid API Key (ip=%s, %s %s, key_sha256=%s, key_len=%zu)\n",
+                auth_log_field(req.remote_addr, 64).c_str(), auth_log_field(req.method, 16).c_str(),
+                req_target.c_str(), key_id.c_str(), req_api_key.size());
 
         return false;
     };
@@ -802,7 +829,7 @@ static void process_handler_response(server_http_req_ptr && request, server_http
                 if (!sink.write(chunk.data(), chunk.size())) {
                     return false;
                 }
-                SRV_DBG("http: streamed chunk: %s\n", chunk.c_str());
+                SRV_DBG("http: streamed chunk: %s\n", common_log_redact_content(chunk).c_str());
             }
             if (!has_next) {
                 sink.done();

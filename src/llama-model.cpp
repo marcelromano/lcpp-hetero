@@ -3331,10 +3331,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         };
                     } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01) {
                         filter_attn = [&](uint32_t il) {
-                            return il < hparams.n_layer() && !hparams.is_recr(il);
+                            return il < hparams.n_layer() && !hparams.is_recr(il) &&
+                                (!cparams.c0_pp_cut || ((il >= cparams.c0_pp_cut) == cparams.c0_pp_tail));
                         };
                         filter_recr = [&](uint32_t il) {
-                            return il < hparams.n_layer() && hparams.is_recr(il);
+                            return il < hparams.n_layer() && hparams.is_recr(il) &&
+                                (!cparams.c0_pp_cut || ((il >= cparams.c0_pp_cut) == cparams.c0_pp_tail));
                         };
 
                         if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {

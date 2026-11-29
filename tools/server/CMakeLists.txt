@@ -59,6 +59,8 @@ set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 target_include_directories(${TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(${TARGET} PRIVATE ../mtmd ${PROJECT_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC server-context llama-ui cpp-httplib ${CMAKE_THREAD_LIBS_INIT})
+# t2420 (F-078): `server-http.cpp` hashes the received token to label 401 lines.
+target_link_libraries(${TARGET} PRIVATE vendor::hash)
 
 add_dependencies(${TARGET} llama-ui-assets)
 

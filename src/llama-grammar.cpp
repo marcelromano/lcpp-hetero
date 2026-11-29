@@ -724,7 +724,8 @@ bool llama_grammar_parser::parse(const char * src) {
             }
         }
     } catch (const std::exception & err) {
-        fprintf(stderr, "%s: error parsing grammar: %s\n\n%s\n", __func__, err.what(), src);
+        fprintf(stderr, "%s: error parsing grammar: %s\n\n%s\n", __func__, err.what(),
+                llama_log_redact_content(src != nullptr ? src : "").c_str());
         rules.clear();
         return false;
     }
@@ -1481,7 +1482,7 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
             grammar.awaiting_trigger = false;
             grammar.trigger_buffer.clear();
             llama_grammar_accept_token(grammar, token, piece);
-            LLAMA_LOG_DEBUG("Grammar triggered on token %u (`%s`)", token, piece.c_str());
+            LLAMA_LOG_DEBUG("Grammar triggered on token %u (`%s`)", token, llama_log_redact_content(piece).c_str());
             return;
         } else {
             auto position = std::make_pair(grammar.trigger_buffer.size(), grammar.trigger_buffer.size() + piece.size());
@@ -1509,11 +1510,11 @@ void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token
                     auto constrained_str = grammar.trigger_buffer.substr(start);
                     grammar.trigger_buffer.clear();
                     grammar.trigger_buffer_positions.clear();
-                    LLAMA_LOG_DEBUG("Grammar triggered on regex: '%s'\n", constrained_str.c_str());
+                    LLAMA_LOG_DEBUG("Grammar triggered on regex: '%s'\n", llama_log_redact_content(constrained_str).c_str());
                     return;
                 }
             }
-            LLAMA_LOG_DEBUG("Grammar still awaiting trigger after token %d (`%s`)\n", token, piece.c_str());
+            LLAMA_LOG_DEBUG("Grammar still awaiting trigger after token %d (`%s`)\n", token, llama_log_redact_content(piece).c_str());
             return;
         }
     }

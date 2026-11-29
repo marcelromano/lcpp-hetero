@@ -1622,7 +1622,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
             }
         }
         const auto & arena = auto_params.parser;
-        LOG_DBG("%s: generated parser:\n%s\n\nparser generation prompt: %s\n", __func__, arena.dump(arena.root()).c_str(), auto_params.generation_prompt.c_str());
+        LOG_DBG("%s: generated parser:\n%s\n\nparser generation prompt: %s\n", __func__, common_log_redact_content(arena.dump(arena.root())).c_str(), common_log_redact_content(auto_params.generation_prompt).c_str());
         return auto_params;
     } catch (const std::exception & e) {
         throw std::invalid_argument(std::string("Unable to generate parser for this template. Automatic parser generation failed: ") + e.what());
@@ -1851,13 +1851,13 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
             mapper->from_ast(ctx.ast, result);
 
             if (ctx.is_debug()) {
-                fprintf(stderr, "\nAST for partial parse (fail):\n%s\n", ctx.ast.dump().c_str());
+                fprintf(stderr, "\nAST for partial parse (fail):\n%s\n", common_log_redact_content(ctx.ast.dump()).c_str());
                 fflush(stderr);
             }
             return msg;
         }
-        LOG_WRN("%s: unparsed %s output: %s\n", __func__, common_chat_format_name(params.format), ctx.input.substr(result.end).c_str());
-        LOG_DBG("%s: full %s output triggering error:\n=== BEGIN ===\n%s\n=== END ===\n", __func__, common_chat_format_name(params.format), ctx.input.c_str());
+        LOG_WRN("%s: unparsed %s output: %s\n", __func__, common_chat_format_name(params.format), common_log_redact_content(ctx.input.substr(result.end)).c_str());
+        LOG_DBG("%s: full %s output triggering error:\n=== BEGIN ===\n%s\n=== END ===\n", __func__, common_chat_format_name(params.format), common_log_redact_content(ctx.input).c_str());
         throw std::runtime_error(std::string("The model produced output that does not match the expected ") + common_chat_format_name(params.format) + " format");
     }
 
@@ -1875,12 +1875,12 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     mapper->from_ast(ctx.ast, result);
 
     if (ctx.is_debug()) {
-        fprintf(stderr, "\nAST for %s parse:\n%s\n", is_partial ? "partial" : "full", ctx.ast.dump().c_str());
+        fprintf(stderr, "\nAST for %s parse:\n%s\n", is_partial ? "partial" : "full", common_log_redact_content(ctx.ast.dump()).c_str());
         fflush(stderr);
     }
 
     if (!is_partial) {
-        LOG_DBG("Parsed message: %s\n", common_chat_msgs_to_json_oaicompat({ msg }).at(0).dump().c_str());
+        LOG_DBG("Parsed message: %s\n", common_log_redact_content(common_chat_msgs_to_json_oaicompat({ msg }).at(0).dump()).c_str());
     }
     return msg;
 }

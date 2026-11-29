@@ -187,7 +187,9 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
 
 llama_context::llama_context(
         const llama_model & model,
-              llama_context_params params) :
+              llama_context_params params,
+              uint32_t c0_pp_cut,
+              bool c0_pp_tail) :
     model(model),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
@@ -415,10 +417,33 @@ llama_context::llama_context(
     cparams.pipeline_parallel = false;
     cparams.training = false;
 
+    if (c0_pp_cut != 0) {
+        if (model.arch != LLM_ARCH_QWEN35MOE || c0_pp_cut >= hparams.n_layer() ||
+                params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
+                params.pooling_type != LLAMA_POOLING_TYPE_NONE ||
+                params.embeddings == c0_pp_tail || !model.devices.empty()) {
+            throw std::invalid_argument("C0 requires a CPU qwen35moe context and an interior cut");
+        }
+        // The dry run only supports cuts with KV and recurrent state on each side.
+        for (int stage = 0; stage != 2; ++stage) {
+            bool kv = false, gdn = false;
+            for (uint32_t il = stage ? c0_pp_cut : 0; il < (stage ? hparams.n_layer() : c0_pp_cut); ++il) {
+                (hparams.is_recr(il) ? gdn : kv) = true;
+            }
+            if (!kv || !gdn) {
+                throw std::invalid_argument("C0 requires KV and GDN layers in both stages");
+            }
+        }
+        cparams.c0_pp_cut = c0_pp_cut;
+        cparams.c0_pp_tail = c0_pp_tail;
+    }
+
     {
         const char * LLAMA_GRAPH_REUSE_DISABLE = getenv("LLAMA_GRAPH_REUSE_DISABLE");
         graph_reuse_disable = LLAMA_GRAPH_REUSE_DISABLE ? (atoi(LLAMA_GRAPH_REUSE_DISABLE) != 0) : graph_reuse_disable;
 
+        // No production graph-cache entry or captured address is shared by C0.
+        graph_reuse_disable |= cparams.c0_pp_cut != 0;
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
         }
@@ -835,6 +860,7 @@ void llama_context::sched_new(const sched_params & params) {
 }
 
 void llama_context::sched_reserve() {
+    c1_select_plan(false);
     if (!sched_need_reserve) {
         return;
     }
@@ -846,6 +872,8 @@ void llama_context::sched_reserve() {
     synchronize();
 
     const int64_t t_start_us = ggml_time_us();
+    for (auto & p : c1_plans) p = c1_plan{};
+    c1_generation = 0;
 
     const uint32_t n_seqs = cparams.n_seq_max;
     const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
@@ -865,7 +893,7 @@ void llama_context::sched_reserve() {
 
     sched_new({
         /*.max_nodes  =*/ max_nodes,
-        /*.parallel   =*/ cparams.pipeline_parallel,
+        /*.parallel   =*/ cparams.pipeline_parallel && !c1_depth,
         /*.op_offload =*/ cparams.op_offload,
     });
 
@@ -963,6 +991,22 @@ void llama_context::sched_reserve() {
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
         }
+    }
+
+    if (c1_depth) {
+        for (unsigned ticket = 0; ticket < c1_depth; ++ticket) {
+            c1_select_plan(true);
+            // init_full() exposes n_seqs KV streams when KV is non-unified.
+            // A one-sequence reserve against that mctx is shape-incompatible.
+            if (!graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc()) ||
+                (cparams.kv_unified && !graph_reserve(n_tokens, 1, n_outputs_pp, mctx.get(), model.no_alloc())))
+                throw std::runtime_error("C1 private arena reserve failed");
+            for (auto * backend : backend_ptrs)
+                LLAMA_LOG_INFO("C1 arena=%u backend=%s bytes=%zu\n", ticket,
+                    ggml_backend_name(backend), ggml_backend_sched_get_buffer_size(sched.get(), backend));
+            c1_select_plan(false);
+        }
+        c1_generation = 0;
     }
 
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -1960,8 +2004,165 @@ static bool llama_graph_cache_size_ok(uint32_t n_tokens) {
     return limit == 0 || (size_t) n_tokens <= limit;
 }
 
+void llama_context::c1_select_plan(bool prefill) {
+    if (!c1_checked) {
+        c1_checked = true;
+        const char * e = getenv("LLAMA_C1_PP_DEPTH");
+        if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) e = nullptr;
+#ifdef LLAMA_C1_PLAN_PROBE_ALLOWED
+        if (!e) {
+            e = getenv("LLAMA_C1_PLAN_PROBE");
+            c1_probe_cpu = e && *e;
+        }
+#endif
+        if (e && *e && !c1_probe_cpu) {
+            unsigned peers = 0;
+            for (auto * backend : backend_ptrs) {
+                const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+                if (ggml_backend_reg_get_proc_address(reg, "ggml_c1_hip_new")) ++peers;
+            }
+            // The production np=3 preset intentionally disables the scheduler's
+            // four copy generations (-ot t1914_nomatch=CPU). C1 owns two private
+            // plans and fences; it does not depend on that legacy PP heuristic.
+            if (peers != 2 || model.arch != LLM_ARCH_QWEN35MOE)
+                throw std::runtime_error("C1 requires QWEN35MOE, two HIP stages and transport opt-in build");
+        }
+        if (e && *e) {
+            if (strcmp(e, "1") && strcmp(e, "2"))
+                throw std::runtime_error("LLAMA_C1_PP_DEPTH must be exactly 1 or 2");
+            c1_depth = unsigned(e[0] - '0');
+        }
+    }
+    if (c1_active >= 0) {
+        auto & p = c1_plans[c1_active];
+        for (size_t i = 0; i < p.done.size(); ++i) {
+            if (p.done[i]) ggml_backend_event_record(p.done[i].get(), backend_ptrs[i]);
+        }
+        p.submitted = true;
+        p.reusable = gf_res_prev_active == gf_res_active.get();
+        p.ntok = gf_active_ntok;
+        p.graph.res = std::move(gf_res_active);
+        if (c1_active != 0) p.graph.sched = std::move(sched);
+        p.graph.buf_epoch = active_buf_epoch;
+        gf_res_active = std::move(c1_normal.res);
+        if (c1_active != 0) sched = std::move(c1_normal.sched);
+        active_buf_epoch = ggml_backend_sched_get_buffer_epoch(sched.get());
+        gf_res_prev_active = c1_active == 0 ? nullptr : c1_normal_prev;
+        gf_active_ntok = c1_normal_ntok;
+        c1_active = -1;
+    }
+    if (!c1_depth) return;
+    if (!prefill) {
+        if (!c1_alias_dirty) return;
+        // Arena zero is also the normal TG arena. Drain its own generation before
+        // changing the allocator's binding or disabling the transport, never a device fence.
+        auto & p = c1_plans[0];
+        if (p.submitted) {
+            for (auto & event : p.done) if (event) ggml_backend_event_synchronize(event.get());
+            p.submitted = false;
+        }
+        const char * share = getenv("LLAMA_C1_SHARE_PRODUCER");
+        if (share && !strcmp(share, "1")) {
+            // TG reuses producer scratch. The other plan may have queued a
+            // later producer generation, so fence both at this boundary only.
+            for (auto & other : c1_plans) {
+                if (!other.submitted) continue;
+                for (auto & event : other.done) if (event) ggml_backend_event_synchronize(event.get());
+                other.submitted = false;
+            }
+        }
+        ggml_backend_sched_set_c1(sched.get(), false);
+        if (p.graph.res) { p.reusable = false; gf_cache_clear(); }
+        c1_alias_dirty = false;
+        return;
+    }
+    const unsigned ticket = c1_generation++ % c1_depth;
+    auto & p = c1_plans[ticket];
+    if (!p.graph.res) {
+        p.graph.res = std::make_unique<llm_graph_result>(graph_max_nodes());
+        if (ticket != 0) {
+            const char * share = getenv("LLAMA_C1_SHARE_PRODUCER");
+            if (share && strcmp(share, "0") && strcmp(share, "1"))
+                throw std::runtime_error("LLAMA_C1_SHARE_PRODUCER must be 0 or 1");
+            if (share && !strcmp(share, "1")) {
+                if (!c1_probe_cpu && ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs[0])) != GGML_BACKEND_DEVICE_TYPE_GPU)
+                    throw std::runtime_error("C1 shared producer requires the first backend to be a GPU");
+                p.graph.sched.reset(ggml_backend_sched_clone_c1_producer(sched.get(), 0));
+            } else {
+                p.graph.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(),
+                    backend_ptrs.size(), graph_max_nodes(), false, cparams.op_offload));
+            }
+            // This arena has one live generation; four scheduler copy generations
+            // would duplicate the 380k attention mask without adding concurrency.
+            ggml_backend_sched_set_c1(p.graph.sched.get(), true);
+        }
+        for (auto * backend : backend_ptrs) {
+            p.done.emplace_back(ggml_backend_event_new(ggml_backend_get_device(backend)));
+            if (!p.done.back() && ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU)
+                throw std::runtime_error("C1 requires events on asynchronous backends");
+        }
+    }
+    const auto wait_start = ggml_time_us();
+    if (p.submitted) {
+        for (auto & event : p.done) if (event) ggml_backend_event_synchronize(event.get());
+        p.submitted = false;
+    }
+    if (getenv("LLAMA_C1_TRACE")) LLAMA_LOG_INFO("C1 plan generation=%llu ticket=%u depth=%u wait_us=%lld at_us=%lld\n",
+        (unsigned long long) c1_generation, ticket, c1_depth, (long long) (ggml_time_us()-wait_start), (long long) ggml_time_us());
+    if (ticket == 0) {
+        if (gf_res_prev_active == gf_res_active.get()) synchronize(); // normal TG -> PP transition
+        gf_cache_clear();
+        c1_alias_dirty = true;
+    }
+    c1_normal.res = std::move(gf_res_active);
+    if (ticket != 0) c1_normal.sched = std::move(sched);
+    c1_normal.buf_epoch = active_buf_epoch;
+    c1_normal_prev = gf_res_prev_active;
+    c1_normal_ntok = gf_active_ntok;
+    gf_res_active = std::move(p.graph.res);
+    if (ticket != 0) sched = std::move(p.graph.sched);
+    else ggml_backend_sched_set_c1(sched.get(), true);
+    active_buf_epoch = p.graph.buf_epoch;
+    gf_res_prev_active = p.reusable ? gf_res_active.get() : nullptr;
+    gf_active_ntok = p.ntok;
+    c1_active = ticket;
+}
+
+void llama_context::c1_release_seq(llama_seq_id seq) {
+    if (!c1_depth) return;
+    c1_select_plan(false); // seal after output/state/h_nextn enqueue, not just after the graph
+    if (seq < 0 || (size_t) seq >= c1_slot_epochs.size()) return;
+    for (auto & p : c1_plans) {
+        bool owns_generation = false;
+        for (const auto & epoch : p.epochs)
+            owns_generation |= epoch.first == seq && epoch.second == c1_slot_epochs[seq];
+        if (!owns_generation) continue;
+        if (p.submitted) {
+            for (auto & event : p.done) if (event) ggml_backend_event_synchronize(event.get());
+            p.submitted = false;
+        }
+        p.reusable = false;
+    }
+    ++c1_slot_epochs[seq];
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     t2012_scope timing("process-ubatch-host");
+    c1_select_plan(ubatch.n_tokens > (c1_probe_cpu ? 1u : 16u));
+    if (c1_active >= 0) {
+        c1_slot_epochs.resize(cparams.n_seq_max);
+        auto & epochs = c1_plans[c1_active].epochs;
+        epochs.clear();
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                const auto seq = ubatch.seq_id[i][j];
+                if (seq < 0 || (size_t) seq >= c1_slot_epochs.size())
+                    throw std::runtime_error("C1 slot out of range");
+                const auto epoch = std::make_pair(seq, c1_slot_epochs[seq]);
+                if (std::find(epochs.begin(), epochs.end(), epoch) == epochs.end()) epochs.push_back(epoch);
+            }
+        }
+    }
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1975,12 +2176,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // Fast path: reuse currently active graph + scheduler split/alloc state.
     const auto gparams_active = graph_params(res, ubatch, mctx, gtype);
     if (!graph_reuse_disable && gf_res_prev_active == res && active_buf_epoch == cur_epoch && res->can_reuse(gparams_active)) {
-        if (cparams.pipeline_parallel) {
+        if (cparams.pipeline_parallel && c1_active < 0) {
             ggml_backend_sched_synchronize(sched.get());
         }
         n_reused++;
     } else {
-        const size_t max_slots = llama_graph_cache_limit();
+        const size_t max_slots = c1_active >= 0 ? 1 : llama_graph_cache_limit();
         bool cache_hit = false;
 
         // cache-scope: com as linhas de h_nextn no device (MTP) e o KV de atencao do
@@ -2088,6 +2289,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 return nullptr;
             }
 
+            if (c1_active >= 0) {
+                // Inputs belong to the plan, not to a device-wide synchronous upload path.
+                for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                    auto * node = ggml_graph_node(gf, i);
+                    for (auto * input : node->src) {
+                        if (input && (input->flags & GGML_TENSOR_FLAG_INPUT) && !input->buffer)
+                            ggml_backend_sched_set_tensor_backend(sched.get(), input, backend_cpu);
+                    }
+                }
+            }
             if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
                 LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
                 ret = GGML_STATUS_ALLOC_FAILED;
@@ -2095,7 +2306,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
 
             const uint64_t new_epoch = ggml_backend_sched_get_buffer_epoch(sched.get());
-            if (new_epoch != cur_epoch) {
+            if (new_epoch != cur_epoch && c1_active < 0) {
                 for (auto & slot : gf_cache) {
                     if (slot.res) {
                         slot.res->reset();
@@ -2727,6 +2938,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
+            if (c1_active >= 0) {
+                synchronize(); // cancellation invalidates a generation only after every stage and DMA drains
+                gf_res_prev_active = nullptr;
+                c1_select_plan(false);
+                ++c1_generation;
+            }
             if (pad_active) {
                 memory->seq_rm(pad_seq_id, pad_pos_start, -1);
             }
@@ -3511,6 +3728,14 @@ ggml_cgraph * llama_context::graph_reserve(
     this->n_input_tensors = llama_graph_n_input_tensors(gf);
     this->n_outputs = save_n_outputs;
 
+    if (c1_active >= 0) {
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            for (auto * input : ggml_graph_node(gf, i)->src) {
+                if (input && (input->flags & GGML_TENSOR_FLAG_INPUT) && !input->buffer)
+                    ggml_backend_sched_set_tensor_backend(sched.get(), input, backend_cpu);
+            }
+        }
+    }
     // initialize scheduler with the specified graph
     if (split_only) {
         if (sizes) {
@@ -3518,10 +3743,12 @@ ggml_cgraph * llama_context::graph_reserve(
         } else {
             ggml_backend_sched_split_graph(sched.get(), gf);
         }
-    } else if (!ggml_backend_sched_reserve(sched.get(), gf)) {
-        GGML_ASSERT(!sizes);
-        LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
-        return nullptr;
+    } else {
+        if (!ggml_backend_sched_reserve(sched.get(), gf)) {
+            GGML_ASSERT(!sizes);
+            LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
+            return nullptr;
+        }
     }
 
     return gf;
@@ -6259,6 +6486,10 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+void llama_c1_release_seq(llama_context * ctx, llama_seq_id seq_id) {
+    if (ctx) ctx->c1_release_seq(seq_id);
 }
 
 float * llama_get_logits(llama_context * ctx) {

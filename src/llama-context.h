@@ -128,7 +128,9 @@ struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
             const llama_model & model,
-                  llama_context_params params);
+                  llama_context_params params,
+                  uint32_t c0_pp_cut = 0,
+                  bool c0_pp_tail = false);
 
     ~llama_context();
 
@@ -141,6 +143,7 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+    void c1_release_seq(llama_seq_id seq);
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -568,6 +571,28 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // C1 experimental PP plans: allocators are private, memory remains owned by this context.
+    struct c1_plan {
+        gf_cache_slot graph;
+        std::vector<ggml_backend_event_ptr> done;
+        bool submitted = false;
+        bool reusable = false;
+        int32_t ntok = 0;
+        std::vector<std::pair<llama_seq_id, uint64_t>> epochs;
+    };
+    std::vector<uint64_t> c1_slot_epochs;
+    c1_plan c1_plans[2];
+    gf_cache_slot c1_normal;
+    llm_graph_result * c1_normal_prev = nullptr;
+    int32_t c1_normal_ntok = 0;
+    int c1_active = -1;
+    uint64_t c1_generation = 0;
+    unsigned c1_depth = 0;
+    bool c1_checked = false;
+    bool c1_probe_cpu = false;
+    bool c1_alias_dirty = false;
+    void c1_select_plan(bool prefill);
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

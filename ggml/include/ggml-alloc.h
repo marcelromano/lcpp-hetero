@@ -48,6 +48,9 @@ typedef struct ggml_gallocr * ggml_gallocr_t;
 GGML_API ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft);
 GGML_API ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs);
 GGML_API ggml_gallocr_t ggml_gallocr_new_shared(ggml_gallocr_t src);
+// C1 only: caller orders producer accesses and fences its stream before growth.
+// Other backends and host inputs have independent buffers. Not cloneable again.
+GGML_API ggml_gallocr_t ggml_gallocr_new_shared_buffer(ggml_gallocr_t src, int buffer_id);
 GGML_API uint64_t       ggml_gallocr_get_buffer_epoch(ggml_gallocr_t galloc);
 GGML_API void           ggml_gallocr_free(ggml_gallocr_t galloc);
 

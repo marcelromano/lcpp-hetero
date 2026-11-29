@@ -169,10 +169,14 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
     auto * inp = build_inp_mem_hybrid();
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    const bool pp_head = cparams.c0_pp_cut && !cparams.c0_pp_tail;
+    ggml_tensor * inp_out_ids = pp_head ? nullptr : build_inp_out_ids();
+
+    const int first = cparams.c0_pp_tail ? cparams.c0_pp_cut : 0;
+    const int end = pp_head ? cparams.c0_pp_cut : n_layer;
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = first; il < end; ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
@@ -222,6 +226,12 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
         inpL = cur;
     }
     cur = inpL;
+    if (pp_head) {
+        // Full-width residual stream, before final norm, with every token kept.
+        cb(cur, "c0_pp_boundary", -1);
+        res->t_embd = cur;
+        return;
+    }
 
     // post-norm hidden state feeds both the LM head and the MTP seed below
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);

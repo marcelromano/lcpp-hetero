@@ -1204,7 +1204,24 @@ struct ggml_backend_sched_identity {
 };
 using ggml_backend_sched_identity_cache = std::map<uint64_t, ggml_backend_sched_identity>;
 
+struct ggml_c1_transfer {
+    void * handle;
+    bool (*retire)(void *, unsigned);
+    bool (*recycle)(void *, unsigned);
+    void (*release)(void *);
+    ggml_backend_t producer;
+    ggml_backend_t consumer;
+    bool used;
+};
+struct ggml_c1_transfers {
+    std::vector<ggml_c1_transfer> pending;
+    ~ggml_c1_transfers() { for (auto & t : pending) t.release(t.handle); }
+};
+
 struct ggml_backend_sched {
+    ggml_c1_transfers * c1;
+    bool c1_failed;
+    int c1_shared_producer;
     ggml_backend_sched_identity_cache * identity_cache;
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
@@ -2050,6 +2067,38 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 }
 
+// Measure the already-split graph without resetting C1's host-input hints.
+// reserve_size() resets hints and its no_alloc path may free a growing arena.
+static bool ggml_backend_sched_c1_capacity_ok(ggml_backend_sched_t sched) {
+    if (!sched->c1) return true;
+    auto measure = ggml_gallocr_new_n(sched->bufts, sched->n_backends);
+    std::vector<size_t> needed(sched->n_backends);
+    ggml_gallocr_reserve_n_size(measure, &sched->graph, sched->node_backend_ids,
+        sched->leaf_backend_ids, needed.data());
+    ggml_gallocr_free(measure);
+    for (int i = 0; i < sched->n_backends; ++i) {
+        auto dev = ggml_backend_get_device(sched->backends[i]);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) continue;
+        size_t free_bytes = 0, total_bytes = 0;
+        ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+        const size_t have = ggml_gallocr_get_buffer_size(sched->galloc, i);
+        const size_t growth = needed[i] > have ? needed[i] - have : 0;
+        const size_t floor = size_t(512) << 20;
+        if (growth && i == sched->c1_shared_producer) {
+            // The consumer owns a separate destination. Only the producer
+            // stream can still read this shared source buffer during DMA.
+            ggml_backend_synchronize(sched->backends[i]);
+        }
+        GGML_LOG_INFO("C1 capacity backend=%s need=%zu have=%zu growth=%zu free=%zu floor=%zu\n",
+            ggml_backend_name(sched->backends[i]), needed[i], have, growth, free_bytes, floor);
+        if (free_bytes < floor || growth > free_bytes - floor) {
+            GGML_LOG_ERROR("C1 capacity refused; preserve ctx/np and 512 MiB reserve\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     bool backend_ids_changed = false;
     for (int i = 0; i < sched->graph.n_nodes; i++) {
@@ -2093,13 +2142,17 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             }
         }
 
-        // the re-allocation may cause the split inputs to be moved to a different address
-        // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
-        for (int i = 0; i < sched->n_backends; i++) {
-            ggml_backend_synchronize(sched->backends[i]);
+        // C1's caller fenced this private arena before reuse. Replanning as KV
+        // grows must not drain the OTHER plan on the same backend streams.
+        // Normal schedulers may share buffers, so retain their original fence.
+        if (!sched->c1) {
+            for (int i = 0; i < sched->n_backends; i++) {
+                ggml_backend_synchronize(sched->backends[i]);
+            }
         }
 
-        if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+        if (!ggml_backend_sched_c1_capacity_ok(sched) ||
+            !ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
         }
@@ -2134,6 +2187,15 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         }
     }
 
+    if (sched->c1 && (input->flags & GGML_TENSOR_FLAG_INPUT) &&
+        input->buffer && ggml_backend_buffer_is_host(input->buffer) &&
+        split_backend->iface.set_tensor_async && ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy)) {
+        // The private plan retains the host input until its consumer fence.
+        // Unlike the normal scheduler, it never aliases another in-flight plan.
+        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+        return;
+    }
+
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
@@ -2145,16 +2207,64 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return;
     }
 
-    // wait for the split backend to finish using the input before overwriting it
-    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-        ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
-    } else {
-        ggml_backend_synchronize(split_backend);
+    // A C1 arena is already consumer-fenced before reuse. Its handoff supplies
+    // the producer dependency; the normal scheduler's extra copy generations
+    // and backend-wide synchronization are neither needed nor safe for overlap.
+    if (!sched->c1) {
+        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+            ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+        } else {
+            ggml_backend_synchronize(split_backend);
+        }
     }
 
     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
         return;
+    }
+
+    if (sched->c1 && ggml_backend_get_device(input_backend) != ggml_backend_get_device(split_backend)) {
+        if (sched->c1_shared_producer >= 0 && split_backend_id == sched->c1_shared_producer &&
+            ggml_backend_dev_type(ggml_backend_get_device(input_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            // A reverse handoff would let the consumer DMA overwrite the
+            // shared producer scratch while the next producer is running.
+            sched->c1_failed = true;
+            GGML_LOG_ERROR("C1 shared producer rejects reverse handoff %s\n", input->name);
+            return;
+        }
+        auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(input_backend));
+        auto create = (void * (*)(ggml_backend_t, ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_c1_hip_new");
+        auto send = (bool (*)(void *, unsigned, const ggml_tensor *, ggml_tensor *)) ggml_backend_reg_get_proc_address(reg, "ggml_c1_hip_send");
+        auto retire = (bool (*)(void *, unsigned)) ggml_backend_reg_get_proc_address(reg, "ggml_c1_hip_retire");
+        auto recycle = (bool (*)(void *, unsigned)) ggml_backend_reg_get_proc_address(reg, "ggml_c1_hip_recycle");
+        auto release = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_c1_hip_free");
+        if (create && send && retire && recycle && release) {
+            ggml_c1_transfer * transfer = nullptr;
+            for (auto & t : sched->c1->pending) {
+                if (!t.used && t.producer == input_backend && t.consumer == split_backend) {
+                    transfer = &t;
+                    break;
+                }
+            }
+            if (!transfer) {
+                void * h = create(input_backend, split_backend);
+                if (!h) {
+                    sched->c1_failed = true;
+                    return;
+                }
+                sched->c1->pending.push_back({h, retire, recycle, release, input_backend, split_backend, false});
+                transfer = &sched->c1->pending.back();
+            }
+            if (!send(transfer->handle, 0, input, input_cpy)) {
+                sched->c1_failed = true;
+                GGML_LOG_ERROR("C1: rejected graph activation handoff %s -> %s\n", input->name, input_cpy->name);
+                return;
+            }
+            transfer->used = true;
+            if (getenv("LLAMA_C1_TRACE")) GGML_LOG_INFO("C1 handoff src=%s dst=%s bytes=%zu at_us=%lld\n",
+                ggml_backend_name(input_backend), ggml_backend_name(split_backend), ggml_nbytes(input), (long long) ggml_time_us());
+            return;
+        }
     }
 
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
@@ -2235,6 +2345,19 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
 bool ggml_backend_meta_set_input_batch(ggml_backend_t, ggml_tensor **, ggml_tensor **, size_t);
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+    if (sched->c1 && sched->c1_shared_producer >= 0) {
+        bool consumer_seen = false;
+        for (int s = 0; s < sched->n_splits; ++s) {
+            const int b = sched->splits[s].backend_id;
+            if (b == sched->c1_shared_producer && consumer_seen) {
+                GGML_LOG_ERROR("C1 shared producer requires one-way layer splits\n");
+                return GGML_STATUS_FAILED;
+            }
+            if (b != sched->c1_shared_producer &&
+                ggml_backend_dev_type(ggml_backend_get_device(sched->backends[b])) != GGML_BACKEND_DEVICE_TYPE_CPU)
+                consumer_seen = true;
+        }
+    }
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
@@ -2297,6 +2420,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_sched_copy_input(sched, split, input);
             }
         }
+        if (sched->c1_failed) return GGML_STATUS_FAILED;
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
@@ -2369,6 +2493,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(backends[n_backends - 1])) == GGML_BACKEND_DEVICE_TYPE_CPU);
 
     struct ggml_backend_sched * sched = (ggml_backend_sched *) calloc(1, sizeof(struct ggml_backend_sched));
+    sched->c1_shared_producer = -1;
 
     const char * GGML_SCHED_DEBUG = getenv("GGML_SCHED_DEBUG");
     sched->debug = GGML_SCHED_DEBUG ? atoi(GGML_SCHED_DEBUG) : 0;
@@ -2449,6 +2574,16 @@ ggml_backend_sched_t ggml_backend_sched_clone_shared(ggml_backend_sched_t src) {
     return clone;
 }
 
+ggml_backend_sched_t ggml_backend_sched_clone_c1_producer(ggml_backend_sched_t src, int producer_id) {
+    GGML_ASSERT(src && producer_id >= 0 && producer_id < src->n_backends);
+    auto dst = ggml_backend_sched_new(src->backends, src->bufts, src->n_backends,
+        src->graph_size_init, false, src->op_offload);
+    ggml_gallocr_free(dst->galloc);
+    dst->galloc = ggml_gallocr_new_shared_buffer(src->galloc, producer_id);
+    src->c1_shared_producer = dst->c1_shared_producer = producer_id;
+    return dst;
+}
+
 uint64_t ggml_backend_sched_get_buffer_epoch(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched != NULL && sched->galloc != NULL);
     return ggml_gallocr_get_buffer_epoch(sched->galloc);
@@ -2466,7 +2601,18 @@ bool ggml_backend_sched_rebind_alloc(ggml_backend_sched_t sched) {
     return ggml_gallocr_rebind_graph(sched->galloc, &sched->graph);
 }
 
+void ggml_backend_sched_set_c1(ggml_backend_sched_t sched, bool enabled) {
+    if (enabled && sched->c1) {
+        sched->c1_failed = false;
+        return;
+    }
+    delete sched->c1;
+    sched->c1 = enabled ? new ggml_c1_transfers : nullptr;
+    sched->c1_failed = false;
+}
+
 void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+    if (sched) { delete sched->c1; sched->c1 = nullptr; }
     if (sched == NULL) {
         return;
     }
@@ -2533,7 +2679,8 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
 
     ggml_backend_sched_split_graph(sched, measure_graph);
 
-    if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+    if (!ggml_backend_sched_c1_capacity_ok(sched) ||
+        !ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
         return false;
     }
 
@@ -2639,7 +2786,32 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
         }
     }
 
-    return ggml_backend_sched_compute_splits(sched);
+    if (sched->c1) {
+        sched->c1_failed = false;
+        // The owner fenced this arena. Reuse its events and pinned staging:
+        // hipHostMalloc/free on every handoff can serialize the two devices.
+        for (auto & t : sched->c1->pending) {
+            if (t.used && !t.recycle(t.handle, 0)) sched->c1_failed = true;
+            t.used = false;
+        }
+        if (sched->c1_failed) {
+            ggml_backend_sched_set_c1(sched, false);
+            ggml_backend_sched_set_c1(sched, true);
+            return GGML_STATUS_FAILED;
+        }
+    }
+    const auto status = ggml_backend_sched_compute_splits(sched);
+    if (sched->c1) {
+        for (auto & t : sched->c1->pending) {
+            if (t.used && !t.retire(t.handle, 0)) sched->c1_failed = true;
+        }
+        if (status != GGML_STATUS_SUCCESS || sched->c1_failed) {
+            ggml_backend_sched_set_c1(sched, false); // drain DMA before caller mutates state
+            ggml_backend_sched_set_c1(sched, true);
+            return GGML_STATUS_FAILED;
+        }
+    }
+    return status;
 }
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {

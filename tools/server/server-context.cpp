@@ -1,5 +1,6 @@
 #include "server-context.h"
 #include "decode-prio.h"
+#include "qasplit-adapt.h"
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
@@ -61,6 +62,52 @@ static const char * kv_admission_cpu_test_env(const char * name) {
 //         n x { n_tokens i64 | pos_min i32 | pos_max i32 | size_tgt u64 | size_dft u64 | size_spec u64 | tgt | dft | spec }
 static constexpr uint32_t SLOT_CKPT_MAGIC   = 0x504b434c; // "LCKP"
 static constexpr uint32_t SLOT_CKPT_VERSION = 1;
+
+// F-053/t2411: content-bearing keys inside the slot snapshot. `prompt`/`generated` came from
+// t2400; the rest are sampling params that carry client or template text (the journal proof
+// caught the client grammar leaking through `params.grammar`).
+static bool slot_snapshot_key_holds_content(const std::string & key) {
+    static const char * keys[] = {
+        "prompt", "generated", "grammar", "generation_prompt",
+        "grammar_triggers", "stop", "dry_sequence_breakers",
+    };
+    for (const char * k : keys) {
+        if (key == k) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void redact_slot_snapshot(json & node);
+
+static void redact_slot_snapshot_value(const std::string & key, json & value) {
+    if (!slot_snapshot_key_holds_content(key)) {
+        redact_slot_snapshot(value);
+        return;
+    }
+    if (value.is_string()) {
+        value = common_log_redact_content(value.get<std::string>());
+    } else if (value.is_array()) {
+        for (auto & v : value) {
+            if (v.is_string()) {
+                v = common_log_redact_content(v.get<std::string>());
+            }
+        }
+    }
+}
+
+static void redact_slot_snapshot(json & node) {
+    if (node.is_object()) {
+        for (auto it = node.begin(); it != node.end(); ++it) {
+            redact_slot_snapshot_value(it.key(), it.value());
+        }
+    } else if (node.is_array()) {
+        for (auto & v : node) {
+            redact_slot_snapshot(v);
+        }
+    }
+}
 
 static uint64_t slot_ckpt_hash_tokens(const llama_tokens & tokens) {
     uint64_t h = 1469598103934665603ULL;
@@ -605,6 +652,7 @@ struct server_slot {
     std::string  debug_generated_text;
     llama_tokens generated_tokens;
     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
+    llama_tokens stream_tokens_pending; // generated token ids not yet sent in a stream chunk (held back by partial UTF-8)
 
     std::vector<completion_token_output> generated_token_probs;
 
@@ -691,6 +739,7 @@ struct server_slot {
         generated_token_probs.clear();
         inp_embd.clear();
         n_sent_text = 0;
+        stream_tokens_pending.clear();
         sampled = LLAMA_TOKEN_NULL;
         has_next_token = true;
         has_new_line = false;
@@ -767,6 +816,7 @@ struct server_slot {
         stop           = STOP_TYPE_NONE;
         stopping_word  = "";
         n_sent_text    = 0;
+        stream_tokens_pending.clear();
 
         if (can_speculate()) {
             spec_draft.clear();
@@ -1002,6 +1052,8 @@ struct server_slot {
 
             t_last_used = ggml_time_us();
 
+            llama_c1_release_seq(ctx_tgt, id);
+            if (ctx_dft) llama_c1_release_seq(ctx_dft, id);
             state = SLOT_STATE_IDLE;
 
             // do not keep context of the child slots - the parent's context is enough
@@ -2529,7 +2581,14 @@ private:
             return false;
         }
 
-        SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
+        if (common_log_no_content()) {
+            // F-053/t2400: keep the slot snapshot, drop the prompt/generated text
+            json snap = slot.to_json();
+            redact_slot_snapshot(snap);
+            SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(snap).c_str());
+        } else {
+            SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
+        }
 
         if (task.type == SERVER_TASK_TYPE_TTS) {
             GGML_ASSERT(has_cap_tts()); // should already checked in route handler
@@ -2669,6 +2728,12 @@ private:
         }
         slot.has_next_token = true;
 
+        // every generated token must reach the stream: a token that ends in a partial UTF-8
+        // sequence is held back and goes out with the chunk that completes the character
+        if (slot.task->params.stream) {
+            slot.stream_tokens_pending.push_back(result.tok);
+        }
+
         // check if there is incomplete UTF-8 character at the end
         bool incomplete = validate_utf8(slot.generated.text) < slot.generated.text.size();
 
@@ -2782,7 +2847,7 @@ private:
             SLT_DBG(slot, "%s", "stopped by EOS\n");
         }
 
-        SLT_DBG(slot, "n_gen = %d, n_remaining = %d, next token: %5d '%s'\n", (int) slot.stats.n_gen, slot.n_remaining(), result.tok, token_str.c_str());
+        SLT_DBG(slot, "n_gen = %d, n_remaining = %d, next token: %5d '%s'\n", (int) slot.stats.n_gen, slot.n_remaining(), result.tok, common_log_redact_content(token_str).c_str());
 
         return slot.has_next_token; // continue
     }
@@ -2886,7 +2951,12 @@ private:
             res->is_begin = true;
         } else {
             res->content = slot.generated.substr(slot.n_sent_text - tkn.text_to_send.size(), tkn.text_to_send.size());
-            res->tokens.assign(1, tkn.tok);
+            if (slot.stream_tokens_pending.empty()) {
+                res->tokens.assign(1, tkn.tok);
+            } else {
+                res->tokens = std::move(slot.stream_tokens_pending);
+                slot.stream_tokens_pending.clear();
+            }
         }
 
         res->n_decoded             = slot.stats.n_gen;
@@ -2940,7 +3010,9 @@ private:
         // in stream mode, content and tokens are already in last partial chunk
         if (slot.task->params.stream) {
             res->content     = {};
-            res->tokens      = llama_tokens{};
+            // tokens still held back by a partial UTF-8 sequence at the end of generation
+            res->tokens      = std::move(slot.stream_tokens_pending);
+            slot.stream_tokens_pending.clear();
         } else {
             res->content     = std::move(slot.generated);
             res->tokens      = std::move(slot.generated_tokens);
@@ -5485,6 +5557,50 @@ private:
             std::getenv("NVIDIA_IK_DECODE_PRIO_PROMPT_TOKENS"));
         n_batch = server_decode_prio_batch_limit(n_batch, batch.size(), decode_prio_prompt_tokens);
 
+        // t2442 (F-041): QaSplit adaptativo. So o trabalho misto prompt/decode e limitado, e so com
+        // U_HIP_QASPLIT_ADAPT ligado; sem linhas de decode no batch a ordem e o orcamento de tokens
+        // de producao ficam intocados (caminho bit-identico).
+        static const int32_t qasplit_adapt_mode  = server_qasplit_adapt_mode(std::getenv("U_HIP_QASPLIT_ADAPT"));
+        static const int32_t qasplit_fixed_units = server_qasplit_fixed_units(std::getenv("U_HIP_QASPLIT_UB"));
+        if (qasplit_adapt_mode > 0 && batch.size() > 0) {
+            int64_t qasplit_prompt_left = 0;
+            int64_t qasplit_ctx         = 0;
+            bool    qasplit_atomic      = false;
+            iterate(slots, [&](server_slot & slot) {
+                if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS ||
+                    slot.task->type == SERVER_TASK_TYPE_REALTIME ||
+                    slot.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT) {
+                    return;
+                }
+                if (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED) {
+                    return;
+                }
+                if (!slot.can_split() || slot.task->tokens.has_mtmd) {
+                    qasplit_atomic = true;
+                    return;
+                }
+                const bool    started = slot.state == SLOT_STATE_STARTED;
+                const int64_t left    = server_qasplit_prompt_left(started, slot.task->n_tokens(),
+                                                                   slot.prompt.n_tokens());
+                if (left > 0) {
+                    qasplit_prompt_left += left;
+                    qasplit_ctx          = std::max(qasplit_ctx,
+                                                    server_qasplit_ctx(started, slot.prompt.n_tokens()));
+                }
+            });
+            if (!qasplit_atomic) {
+                n_batch = server_qasplit_adapt_limit(n_batch, n_ubatch, (int32_t) batch.size(),
+                                                    qasplit_prompt_left, qasplit_ctx,
+                                                    qasplit_adapt_mode, qasplit_fixed_units);
+            }
+            if (std::getenv("U_HIP_QASPLIT_TRACE")) {
+                SRV_INF("t2442 qasplit mode=%d fixed=%d decode=%d left=%lld ctx=%lld n_batch=%d/%d\n",
+                               qasplit_adapt_mode, qasplit_fixed_units, (int) batch.size(),
+                               (long long) qasplit_prompt_left, (long long) qasplit_ctx,
+                               n_batch, llama_n_batch(ctx_tgt));
+            }
+        }
+
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
@@ -7287,6 +7403,40 @@ static json parse_tts_body(const server_http_req & req) {
     return body;
 }
 
+// t2429/F-112: contadores do prefiltro top-k do host (t2049/t2427), por PROCESSO
+// (libllama-common). Sao series de observacao: os +15% de decode do F-047 podem deixar de ser
+// aplicados em silencio (gramatica, reasoning-budget, backend-sampling, top-k no device) e sem
+// isso nenhum numero acusa. Custo: os atomics que ja existiam; zero com o prefiltro desligado.
+static void append_host_topk_metrics(std::string & out) {
+    const common_host_topk_stats st = common_host_topk_stats_get();
+    auto add = [&out](const char * name, const char * help, const char * type, double value) {
+        out += "# HELP llamacpp:";
+        out += name;
+        out += " ";
+        out += help;
+        out += "\n# TYPE llamacpp:";
+        out += name;
+        out += " ";
+        out += type;
+        out += "\nllamacpp:";
+        out += name;
+        out += " ";
+        out += std::to_string(value);
+        out += "\n";
+    };
+    add("host_topk_calls_total", "Samplings que tentaram o prefiltro top-k do host (denominador).", "counter", (double) st.calls);
+    add("host_topk_fast_total", "Samplings atendidos pelo prefiltro top-k do host (caminho rapido).", "counter", (double) st.fast);
+    add("host_topk_nan_total", "Recusas do prefiltro top-k: logits com NaN.", "counter", (double) st.nan);
+    add("host_topk_no_threshold_total", "Recusas do prefiltro top-k: k-esimo logit = -inf (sem limiar).", "counter", (double) st.no_threshold);
+    add("host_topk_tie_edge_total", "Recusas do prefiltro top-k: empate na borda (> k candidatos).", "counter", (double) st.tie_edge);
+    add("host_topk_tie_in_total", "Recusas do prefiltro top-k: empate dentro do top-k (ordem nao unica).", "counter", (double) st.tie_in);
+    add("host_topk_verify_ok_total", "LLAMA_HOST_TOPK_VERIFY: conferencias iguais ao caminho original.", "counter", (double) st.verify_ok);
+    add("host_topk_verify_bad_total", "LLAMA_HOST_TOPK_VERIFY: divergencias do caminho original (deve ser 0).", "counter", (double) st.verify_bad);
+    add("host_topk_k", "Ultimo k do plano do prefiltro (-1 = ultimo plano nao aplicavel).", "gauge", (double) st.k);
+    const double tentativas = (double) st.calls;
+    add("host_topk_fast_ratio", "Fracao das amostragens atendidas pelo caminho rapido desde o start.", "gauge", tentativas > 0 ? (double) st.fast / tentativas : 0.0);
+}
+
 void server_routes::init_routes() {
     // IMPORTANT: all lambda functions must start with create_response()
     // this is to ensure that the server_res_generator can handle sleeping case correctly
@@ -7320,6 +7470,7 @@ void server_routes::init_routes() {
             res->content_type = "text/plain; version=0.0.4";
             res->status = 200;
             res->data = tmp.to_metrics();
+            append_host_topk_metrics(res->data);
             // the gauges are averaged over the window between two scrapes
             cached_metrics.reset_bucket();
             should_reset_buckets = true;
@@ -7361,6 +7512,7 @@ void server_routes::init_routes() {
             res->content_type = "text/plain; version=0.0.4";
             res->status = 200;
             res->data = res_task->to_metrics();
+            append_host_topk_metrics(res->data);
         }
 
         return res;
@@ -7724,7 +7876,7 @@ void server_routes::init_routes() {
         std::vector<raw_buffer> files;
         json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
-        SRV_DBG("converted request: %s\n", body.dump().c_str());
+        SRV_DBG("converted request: %s\n", common_log_redact_content(body.dump()).c_str());
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -7760,7 +7912,7 @@ void server_routes::init_routes() {
             req.files,
             files);
         SRV_DBG("%s\n", "Request converted: OpenAI Transcriptions -> OpenAI Chat Completions");
-        SRV_DBG("converted request: %s\n", body.dump().c_str());
+        SRV_DBG("converted request: %s\n", common_log_redact_content(body.dump()).c_str());
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -8021,7 +8173,7 @@ void server_routes::init_routes() {
         std::vector<raw_buffer> files;
         json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
-        SRV_DBG("converted request: %s\n", body.dump().c_str());
+        SRV_DBG("converted request: %s\n", common_log_redact_content(body.dump()).c_str());
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -8144,7 +8296,7 @@ void server_routes::init_routes() {
     this->post_speech_oai = [this](const server_http_req & req) {
         json body = convert_speech_to_tts(parse_tts_body(req));
         SRV_DBG("%s\n", "Request converted: OpenAI Speech -> TTS");
-        SRV_DBG("converted request: %s\n", body.dump().c_str());
+        SRV_DBG("converted request: %s\n", common_log_redact_content(body.dump()).c_str());
         return handle_tts_impl(req, std::move(body));
     };
 

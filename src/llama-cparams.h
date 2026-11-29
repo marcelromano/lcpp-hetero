@@ -8,6 +8,10 @@
 #define LLAMA_MAX_SEQ 256
 
 struct llama_cparams {
+    // Internal CPU C0 fixture. Zero keeps the ordinary graph and memory.
+    uint32_t c0_pp_cut = 0;
+    bool c0_pp_tail = false;
+
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
     uint32_t n_batch;

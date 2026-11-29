@@ -2274,6 +2274,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
+    io.section(llama_state_section::kv);
     io.write(&n_stream, sizeof(n_stream));
 
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -2442,6 +2443,7 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
 
             if (has_cell_ext()) {
                 const llama_kv_cell_ext ext = cells.ext_get(i);
+                io.section(llama_state_section::kv_text_token, offsetof(llama_kv_cell_ext, tok));
                 io.write(&ext, sizeof(ext));
             }
 
@@ -2459,10 +2461,12 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     const uint32_t n_layer = layers.size();
 
     io.write(&v_trans, sizeof(v_trans));
+    io.section(llama_state_section::k, UINT32_MAX);
     io.write(&n_layer, sizeof(n_layer));
     io.write(&n_rot_k, sizeof(n_rot_k));
     io.write(&n_rot_v, sizeof(n_rot_v));
 
+    io.section(llama_state_section::k);
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
     for (const auto & layer : layers) {
@@ -2472,6 +2476,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
         auto * k = layer.k_stream[cr.strm];
 
+        io.section(llama_state_section::k, il + 1);
         // Write key type
         const int32_t k_type_i = (int32_t) k->type;
         io.write(&k_type_i, sizeof(k_type_i));
@@ -2488,6 +2493,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         }
     }
 
+    io.section(llama_state_section::v);
     if (!v_trans) {
         for (const auto & layer : layers) {
             const uint32_t il = layer.il;
@@ -2499,6 +2505,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
                 continue;
             }
 
+            io.section(llama_state_section::v, il + 1);
             // Write value type
             const int32_t v_type_i = (int32_t) v->type;
             io.write(&v_type_i, sizeof(v_type_i));
@@ -2528,6 +2535,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
                 continue;
             }
 
+            io.section(llama_state_section::v, il + 1);
             // Write value type
             const int32_t v_type_i = (int32_t) v->type;
             io.write(&v_type_i, sizeof(v_type_i));

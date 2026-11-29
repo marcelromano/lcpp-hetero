@@ -8406,7 +8406,28 @@ static void ggml_backend_cuda_token_graph_free(ggml_backend_t backend, void * gr
 #endif
 }
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_C1_HANDOFF) && !defined(GGML_CUDA_NO_PEER_COPY)
+#include "c1-hip-handoff.cuh"
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_C1_HANDOFF) && !defined(GGML_CUDA_NO_PEER_COPY)
+    if (strcmp(name, "ggml_c1_hip_new") == 0) {
+        return (void *) ggml_c1_hip_new;
+    }
+    if (strcmp(name, "ggml_c1_hip_send") == 0) {
+        return (void *) ggml_c1_hip_send;
+    }
+    if (strcmp(name, "ggml_c1_hip_retire") == 0) {
+        return (void *) ggml_c1_hip_retire;
+    }
+    if (strcmp(name, "ggml_c1_hip_recycle") == 0) {
+        return (void *) ggml_c1_hip_recycle;
+    }
+    if (strcmp(name, "ggml_c1_hip_free") == 0) {
+        return (void *) ggml_c1_hip_free;
+    }
+#endif
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

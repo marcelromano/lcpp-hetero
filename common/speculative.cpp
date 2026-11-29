@@ -432,7 +432,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
                     SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
                             seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                            common_log_redact_content(common_token_to_piece(ctx_dft, cur_p->data[k].id)).c_str());
                 }
 
                 // add drafted token for each sequence
@@ -882,7 +882,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                 for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
                     SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
                             seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                            common_log_redact_content(common_token_to_piece(ctx_dft, cur_p->data[k].id)).c_str());
                 }
 
                 const llama_token id = cur_p->data[0].id;
@@ -1504,7 +1504,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
                         LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
                                 seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                                common_log_redact_content(common_token_to_piece(ctx_dft, cur_p->data[k].id)).c_str());
                     }
 
                     const llama_token id = cur_p->data[0].id;
@@ -1523,7 +1523,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
                         LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
                                 seq_id, k, i - 1, cur_p->data[k].id, cur_p->data[k].p,
-                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                                common_log_redact_content(common_token_to_piece(ctx_dft, cur_p->data[k].id)).c_str());
                     }
 
                     const llama_token id = cur_p->data[0].id;
@@ -2014,7 +2014,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
                     SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
                             seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                            common_log_redact_content(common_token_to_piece(ctx_dft, cur_p->data[k].id)).c_str());
                 }
 
                 // add drafted token for each sequence

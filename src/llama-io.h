@@ -8,6 +8,9 @@
 
 struct ggml_tensor;
 
+// Optional boundaries in the canonical hybrid v4 writer; ordinary writers ignore them.
+enum class llama_state_section { kv, kv_text_token, k, v, recurrent, r, s, end };
+
 class llama_io_write_i {
 public:
     llama_io_write_i() = default;
@@ -18,6 +21,8 @@ public:
 
     // bytes written so far
     virtual size_t n_bytes() = 0;
+
+    virtual void section(llama_state_section, uint32_t = 0) {}
 
     void write_string(const std::string & str);
 };

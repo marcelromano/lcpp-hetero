@@ -1525,7 +1525,7 @@ struct mtmd_tokenizer {
                         } else if (out_str) {
                             auto & ptr = text_from_lazy.emplace_back(out_str); // remember to free it later
                             expanded.push_back({ptr, nullptr, parse_special});
-                            LOG_DBG("%s: lazy callback returned text: %s\n", __func__, out_str);
+                            LOG_DBG("%s: lazy callback returned text: %s\n", __func__, mtmd_log_redact_content(out_str).c_str());
                         }
                     } else if (res == -1) {
                         // EOF: lazy part removes itself (not added to expanded)
@@ -1621,7 +1621,7 @@ struct mtmd_tokenizer {
         if (vocab == nullptr) {
             throw std::runtime_error("llama_vocab is not provided");
         }
-        LOG_DBG("%s: %s\n", __func__, txt.c_str());
+        LOG_DBG("%s: %s\n", __func__, mtmd_log_redact_content(txt).c_str());
         auto tokens = mtmd_tokenize_text_internal(vocab, txt, /* add_special */ false, parse_special);
         add_text(tokens);
     }

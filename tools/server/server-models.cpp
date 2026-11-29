@@ -1960,7 +1960,7 @@ struct server_models_sse_client {
                 }
                 // continue waiting otherwise
             } else {
-                SRV_DBG("recv result for client_id=%d: %s\n", client_id, safe_json_to_str(result->to_json()).c_str());
+                SRV_DBG("recv result for client_id=%d: %s\n", client_id, common_log_redact_content(safe_json_to_str(result->to_json())).c_str());
                 return result;
             }
         }

@@ -488,6 +488,10 @@ struct ggml_gallocr {
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
     struct vbuffer ** buffers; // aliases pool->buffers [n_buffers]
     struct ggml_vbuffer_pool * pool;
+    // C1: one stream-ordered producer buffer can be shared; all other
+    // backends (including host inputs) remain owned by the private pool.
+    struct ggml_vbuffer_pool * shared_pool;
+    int shared_index;
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
 
@@ -554,17 +558,49 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
 }
 
 ggml_gallocr_t ggml_gallocr_new_shared(ggml_gallocr_t src) {
-    GGML_ASSERT(src != NULL && src->pool != NULL);
+    GGML_ASSERT(src != NULL && src->pool != NULL && src->shared_pool == NULL);
     return ggml_gallocr_new_with_pool(src->bufts, src->n_buffers, src->pool);
+}
+
+ggml_gallocr_t ggml_gallocr_new_shared_buffer(ggml_gallocr_t src, int buffer_id) {
+    GGML_ASSERT(src && !src->shared_pool && buffer_id >= 0 && buffer_id < src->n_buffers);
+    // Duplicate bufts would alias another private entry during reservation.
+    for (int i = 0; i < src->n_buffers; ++i) {
+        GGML_ASSERT(i == buffer_id || src->bufts[i] != src->bufts[buffer_id]);
+    }
+    ggml_gallocr_t dst = ggml_gallocr_new_n(src->bufts, src->n_buffers);
+    dst->shared_pool = src->pool;
+    dst->shared_pool->refcount++;
+    dst->shared_index = buffer_id;
+    dst->buffers[buffer_id] = src->pool->buffers[buffer_id];
+    return dst;
+}
+
+static void ggml_gallocr_sync_shared(ggml_gallocr_t galloc) {
+    if (galloc->shared_pool) {
+        galloc->buffers[galloc->shared_index] = galloc->shared_pool->buffers[galloc->shared_index];
+    }
 }
 
 uint64_t ggml_gallocr_get_buffer_epoch(ggml_gallocr_t galloc) {
     GGML_ASSERT(galloc != NULL && galloc->pool != NULL);
-    return galloc->pool->epoch;
+    // Both epochs are monotonic. Any resize invalidates bindings in this plan.
+    return galloc->pool->epoch + (galloc->shared_pool ? galloc->shared_pool->epoch : 0);
 }
 
 ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft) {
     return ggml_gallocr_new_n(&buft, 1);
+}
+
+static void ggml_vbuffer_pool_release(struct ggml_vbuffer_pool * pool) {
+    if (!pool || --pool->refcount != 0) return;
+    for (int i = 0; i < pool->n_buffers; ++i) {
+        bool duplicate = false;
+        for (int j = 0; j < i; ++j) duplicate |= pool->buffers[j] == pool->buffers[i];
+        if (!duplicate) ggml_vbuffer_free(pool->buffers[i]);
+    }
+    free(pool->buffers);
+    free(pool);
 }
 
 void ggml_gallocr_free(ggml_gallocr_t galloc) {
@@ -572,27 +608,13 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
         return;
     }
 
-    if (galloc->pool != NULL) {
-        galloc->pool->refcount--;
-        if (galloc->pool->refcount == 0) {
-            for (int i = 0; i < galloc->pool->n_buffers; i++) {
-                if (galloc->pool->buffers != NULL) {
-                    bool freed = false;
-                    for (int j = 0; j < i; j++) {
-                        if (galloc->pool->buffers[j] == galloc->pool->buffers[i]) {
-                            freed = true;
-                            break;
-                        }
-                    }
-                    if (!freed) {
-                        ggml_vbuffer_free(galloc->pool->buffers[i]);
-                    }
-                }
-            }
-            free(galloc->pool->buffers);
-            free(galloc->pool);
-        }
+    if (galloc->shared_pool) {
+        GGML_ASSERT(galloc->pool->refcount == 1);
+        // This alias is owned by shared_pool, never by our private pool.
+        galloc->buffers[galloc->shared_index] = NULL;
+        ggml_vbuffer_pool_release(galloc->shared_pool);
     }
+    ggml_vbuffer_pool_release(galloc->pool);
 
     for (int i = 0; i < galloc->n_buffers; i++) {
         if (galloc->buf_tallocs != NULL) {
@@ -864,6 +886,8 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
 
 static bool ggml_gallocr_reserve_n_impl(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc) {
+    GGML_ASSERT(!no_alloc || !galloc->shared_pool);
+    ggml_gallocr_sync_shared(galloc);
     size_t min_hash_size = graph->n_nodes + graph->n_leafs;
     // add 25% margin to avoid hash collisions
     min_hash_size += min_hash_size / 4;
@@ -982,6 +1006,10 @@ static bool ggml_gallocr_reserve_n_impl(
             }
 #endif
             ggml_vbuffer_free(galloc->buffers[i]);
+            if (galloc->shared_pool && i == galloc->shared_index) {
+                galloc->shared_pool->buffers[i] = NULL;
+                galloc->shared_pool->epoch++;
+            }
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
             } else {
@@ -990,6 +1018,9 @@ static bool ggml_gallocr_reserve_n_impl(
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     return false;
                 }
+            }
+            if (galloc->shared_pool && i == galloc->shared_index) {
+                galloc->shared_pool->buffers[i] = galloc->buffers[i];
             }
         }
     }
@@ -1099,6 +1130,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 }
 
 bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    ggml_gallocr_sync_shared(galloc);
     if (ggml_gallocr_needs_realloc(galloc, graph)) {
         if (galloc->n_buffers == 1) {
 #ifndef NDEBUG
@@ -1183,6 +1215,7 @@ bool ggml_gallocr_rebind_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph
 }
 
 size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
+    ggml_gallocr_sync_shared(galloc);
     GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
 
     if (galloc->buffers[buffer_id] == NULL) {
