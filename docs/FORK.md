@@ -1,53 +1,169 @@
-# Snapshots de produção — MI50 (gfx906) e RTX 3090 (sm86)
+# Fork para RTX 3090, AMD MI50 e RX 7900 XT
 
-## Licença e atribuição
+## Base e escopo
 
-Esta linha deriva do upstream [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)
-(MIT), a partir da release **v1.0.0** (`b1b770d90`). O histórico upstream e os
-arquivos `LICENSE`, `AUTHORS` e `CONTRIBUTING` permanecem intactos; a atribuição
-aos autores do código de origem não é substituída pela autoria dos commits de
-integração deste fork.
+Esta linha deriva do upstream `ggml-org/llama.cpp` (MIT). O `master` mantém a
+série curada sobre `de699957b92f490efebad149665b0dccf127eaff` (base de
+2026-08-01). O histórico upstream permanece intacto; os commits de integração
+não substituem a atribuição aos autores do código de origem.
 
-Parte dos kernels e da instrumentação foi desenvolvida com auxílio de agentes de
-IA. Não se reivindica exclusividade sobre código upstream nem sobre as ideias
-citadas. Avisos de terceiros já presentes no upstream (por exemplo o copyright
-ggml do backport GCN) foram preservados.
+As branches `prod/*` são snapshots de árvores de produção pessoal, para três
+alvos físicos: **RTX 3090 (sm_86)**, **AMD MI50 (gfx906)** e **RX 7900 XT
+(gfx1100)** emparelhada com duas MI50 (gfx906). Não são releases nem
+validação numérica; ver "Validação e limites".
+
+| branch | árvore de produção | alvo |
+|---|---|---|
+| `prod/mi50-v1` + tag `prod/mi50-t2101` | série curada gfx906 sobre `v1.0.0` | 2× MI50 |
+| `prod/3090-v1` + tag `prod/3090-t2087` | série curada sm86 | RTX 3090 |
+| `prod/multiarch-t2112` | `prod/mi50-v1` + receita multi-arquitetura | MI50 + RX 7900 XT |
+| `prod/35b-t2458` + tag `prod/35b-t2458` | `prod/multiarch-t2112` + 5 patches do par 35B | MI50 + RX 7900 XT (par) |
+| `prod/27b-t2443` + tag `prod/27b-t2443` | snapshot da linha 27B sobre upstream `e626db7ca` | RTX 3090 |
+
+Cada commit de snapshot corresponde à árvore declarada da receita de build do
+fork; o `tree` do git é o mesmo que gera o binário instalado. O topo das
+branches acrescenta apenas este documento e a seção "Sobre este fork" do
+`README`, que não entram no binário.
+
+`prod/27b-t2443` é um snapshot único: a linha interna de desenvolvimento do
+27B (base `2fc2733ca`, 2026-11-28) é publicada achatada sobre o commit upstream
+`e626db7ca` (2026-11-20), porque os commits intermediários carregam histórico
+de trabalho privado. A equivalência com a produção é verificável pelo `tree`
+declarado `7e4a9720820ee28cb93cee320df5635e42eaedf0`, com duas alterações de
+sanitização declaradas em "Validação e limites".
+
+## Origem dos patches
+
+| Patch | Origem e adaptação |
+|---|---|
+| Recursos de memória, checkpoint limitado e restore híbrido | Original deste fork, sobre serialização e memória upstream. Mantém limites de leitura antes de escritas, contabilidade por recurso e snapshots recorrentes. |
+| Estado especulativo | Original: preservação/limpeza da linha oculta MTP e estado Eagle3 nas operações de slot. |
+| Operações de slot e admissão KV | Original: protocolo transacional, fencing, limites por recurso e escopo de admissão. |
+| Sampling esparso e greedy rápido | Original sobre samplers upstream; mantém fallback para cadeias não elegíveis. Não inclui experimentos de prefilter. |
+| Fusões GPU de decode e quantização compartilhada | Original sobre as primitivas upstream; macros opt-in preservam os caminhos comuns. |
+| Tabela MMQ GCN | Backport do [PR #27841](https://github.com/ggml-org/llama.cpp/pull/27841), por thelittlefireman, commit `2df4b9551bbc2e1a4600fb85cf180c91aa3d7a2f`. |
+| Extensões gfx906 | Extensões locais originais: geometria wave64, MMVQ/IQ, LDS/SWAR, reutilização de cargas e tabelas de prefill, sobre o MMQ/vecdot upstream e a tabela GCN acima. A pilha histórica também é usada com o runtime [ML-gfx906](https://github.com/mixa3607/ML-gfx906); não se importa aqui a receita de empacotamento desse projeto. |
+| COLA/estado de convolução | Implementação local. A inspiração explícita no código para a fusão do estado de convolução é [ikawrakow/ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp), não uma importação de seu backend inteiro. |
+| Fusão canais-primeiro do estado de convolução (ikcs) | Implementação local sobre o item acima: matcher e kernel com os strides do layout de replay (par 35B, F-042). |
+| Flash Attention KVQ/GQA | Original: K q8_0, V q4_0, dimensão 256, query quantizada e reuse de tiles GQA. [PR #30792](https://github.com/ggml-org/llama.cpp/pull/30792) e [issue #29935](https://github.com/ggml-org/llama.cpp/issues/29935) são trabalho relacionado, não doadores. |
+| GDN MMA | Backport de [#29353](https://github.com/ggml-org/llama.cpp/pull/29353), commit upstream `62df1815bc053066761f4eac58e288f23778e164`, com origem anterior em qvac-fabric PR257, commit `53f0027d8070715fe9ad2131f3201bb0001d4eed`. Helpers isolados de swizzle/ldmatrix, adaptação local de IDs de estado, replay escalar dos últimos snapshots e produto BF16 low-low opcional. Aviso de copyright ggml preservado. |
+| AllReduce HIP BF16 | Original: staging pinned/copy-only de dois dispositivos, tensores F32 e transporte BF16. Suporte HIP upstream [#27825](https://github.com/ggml-org/llama.cpp/pull/27825) é contexto relacionado; CUDA conserva seu pipeline existente. O arredondamento do parcial remoto não é numericamente exato em F32. |
+| KV span por sequência | Original: seleção de janela, colocação por sequência, máscara e views relativas à janela. |
+| Pré-liberação especulativa e cancelamento de proxy | Originais: liberar cauda obsoleta antes do novo prompt; abortar upstream somente enquanto a requisição está em voo. |
+| Redação de conteúdo e teto de linha de log | Original (F-053/F-084): o snapshot de slot descarta texto de prompt/geração e cada linha de log é limitada a 8 KiB, para não vazar conteúdo de cliente no journal. |
+| Prefiltro top-k no host | Original (F-047): decisão de top-k no host para o decode especulativo, com o caminho comum preservado. |
+| Contadores do prefiltro em `/metrics` | Original (F-112): séries `llamacpp:host_topk_*` a partir do último top-k observado. |
+| 401 atribuível | Original (F-091): a linha de 401 identifica a chave/cliente por `sha256[:12]`, IP e método/rota, sem nunca imprimir o token. |
+| QaSplit adaptativo | Original (F-041): limita o `n_batch` de trabalho misto quando há linha de decode no batch; opt-in por variável de ambiente, produção bit a bit sem ela. |
+| Identidade de layout do estado por slot | Original (t2415): identificador de layout (`ss-<hex>`) no `/slots` e no envelope da operação de slot. |
+| Testes e perfis de build | Integração original deste fork. |
+
+Parte dos kernels foi desenvolvida com auxílio de agentes de IA. Não se
+reivindica exclusividade sobre código upstream ou sobre as ideias citadas.
+A licença MIT em `LICENSE` e os avisos de terceiros existentes foram mantidos.
 
 ## Rótulos internos
 
-Os nomes de macro/env `GGML_EXP_*_T20xx`, a env `T2012_TRACE` e os prefixos de
-log no formato `[t2012-*]` / `tNNNN ...` são **rótulos internos de experimento**.
-Eles foram mantidos de propósito: são a receita de build e a saída de diagnóstico
-do binário de produção, e renomeá-los invalidaria a correspondência exata entre
-árvore, flags e binário. Não têm semântica pública, não indicam versão nem
-estado de suporte. O mesmo vale para os nomes de tags e referências `tNNNN` que
-aparecem em comentários como marcadores de linhagem interna.
+Comentários e prefixos de log preservam rótulos de desenvolvimento (`tNNNN`,
+`F-###`) e nomes de macro `GGML_EXP_*`/`T20xx`. São referências internas de
+proveniência, mantidas para que a árvore publicada corresponda ao binário de
+produção; não têm semântica pública nem implicam suporte. Renomeá-las exigiria
+rebuild e nova validação da receita.
 
-## Linhagem das branches
+## Compilação
 
-| ref | base | conteúdo | binário `llama-server` (sha256) |
-|---|---|---|---|
-| `master` | upstream `de699957b` | série curada de backports por finalidade (perfis de build explícitos, testes com geradores sintéticos) | — |
-| `prod/mi50-v1` + tag `prod/mi50-t2101` | `v1.0.0` | 7 commits por área sobre a árvore viva da produção MI50 (4 198 arquivos) | `1354bf687bd5f12aac4efcf33a325f8790291d61ba9b4c5cd10fcad115a410dd` |
-| `prod/3090-v1` + tag `prod/3090-t2087` | `v1.0.0` | baseline do snapshot upstream da produção reconstruído + 5 áreas + correção de cache de prompt | `4d317d3b84e24b35716e452149c9bfeb67d19e3c1e9671a5c67f693ebc912d5c` |
-| `prod/multiarch-t2112` | `prod/mi50-v1` | só receita: `-DAMDGPU_TARGETS/-DGPU_TARGETS="gfx906;gfx1100"`; fonte idêntica à `prod/mi50-v1` | `6725b4e53f71f34df6dfff2cfc4b51d07bd3669dd123b7b9be0b5d7d092cbaf6` |
-| tag `archive/publish-20261104` | `de699957b` | ponta pública anterior (`33800c21`), preservada como arquivo | — |
+Perfis explícitos; use diretórios de build separados. Sem perfil, as macros
+experimentais não são habilitadas em bloco.
 
-O commit de docs desta série não altera código: acrescenta este arquivo e, na
-`prod/multiarch-t2112`, a receita em `docs/BUILD-MULTIARCH.md`. A
-`prod/multiarch-t2112` restaura ainda os três arquivos de upstream que a árvore
-importada havia perdido (`build-xcframework.sh`, um log de bench e um
-`xcshareddata/`), de modo que ela não parece apagar arquivos do upstream.
+RTX 3090, CUDA 12.8 e compilador host compatível:
 
-## Proveniência e limites
+```sh
+cmake -S . -B build-3090 -DLLAMA_FORK_TARGET=rtx3090 \
+  -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA_GDN_MMA_FOUR_TERM=ON \
+  -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=ON
+cmake --build build-3090 --target llama-server test-backend-ops -j3
+```
 
-Cada branch é a **fonte exata** da árvore que gerou o binário indicado acima
-(comparação `diff -r` vazia contra a árvore de produção correspondente, exceto
-por linhas de comentário e por este `docs/FORK.md`). A correspondência
-binário↔árvore↔flags é o que os rótulos internos preservam.
+O perfil seleciona sm_86 e FA all-quants. `GGML_CUDA_GDN_MMA=1` habilita
+GDN MMA em runtime; o padrão continua desligado. O backport exige um prefixo
+suficiente e uma sequência elegível; decode pequeno, KDA e shapes não
+suportados conservam fallback. Quatro termos recompõem o produto das duas
+componentes BF16, não todos os bits dos operandos F32 originais.
 
-Estes são snapshots pessoais de produção, publicados como registro técnico, **sem
-suporte** e **sem validação numérica** nesta publicação. Não são uma release do
-upstream, não representam um rebase ao upstream mais recente e não devem ser
-lidos como recomendação de flags para outras máquinas. Reproduzir os números
-exige a mesma GPU, runtime, modelo e janela de medição.
+MI50, ROCm 7.2.4 com bibliotecas que suportem gfx906:
+
+```sh
+cmake -S . -B build-mi50 -DLLAMA_FORK_TARGET=mi50 \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=ON
+cmake --build build-mi50 --target llama-server test-backend-ops -j3
+```
+
+O perfil seleciona gfx906, FA all-quants e as macros da pilha histórica.
+O arquivo GDN MMA CUDA não é compilado pelo backend HIP. COLA, GCN e os
+predicados de dispatch mantêm seus controles de runtime. Usar `-D` CMake
+sem uma opção conectada não habilita uma macro C/C++; os perfis acima fazem
+essa ligação explicitamente, inclusive entre common, llama e backend.
+
+Par 35B (2× MI50 + RX 7900 XT), ROCm 7.2.4 e as mesmas macros do perfil
+gfx906, com dois alvos no mesmo binário:
+
+```sh
+cmake -S . -B build-pair -DGGML_HIP=ON "-DAMDGPU_TARGETS=gfx906;gfx1100" \
+  -DGGML_CUDA_FA_QUANTS=q4_0-q4_0,q8_0-q4_0,q8_0-q8_0,f16-f16 \
+  -DGGML_HIP_C1_HANDOFF=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+  -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=ON
+cmake --build build-pair --target llama-server test-backend-ops -j3
+```
+
+O 35B usa o par heterogêneo: o split de camadas e o handoff C1 são parte do
+contrato binário desta linha. Não misture bibliotecas de arquiteturas ou
+perfis diferentes no mesmo par.
+
+27B (RTX 3090), CUDA 12.8:
+
+```sh
+cmake -S . -B build-27b -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 \
+  -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA_FA=ON -DGGML_CUDA_FA_ALL_QUANTS=OFF \
+  -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF
+cmake --build build-27b --target llama-server -j3
+```
+
+O `prod/27b-t2443` usa `GGML_COLA`/`GGML_IKCS_TMP` e o knobs de decodificação
+`LLAMA_DECODE_WARMUP=0` em ROCm; os mesmos `-D` do perfil sm_86 acima são o
+ponto de partida. `GGML_CUDA_FA_ALL_QUANTS=OFF` mantém só os pares de FA
+usados em produção.
+
+NCCL/RCCL são opcionais e dependem da instalação. Os builds de integração
+podem desabilitar NCCL; isso não testa sua comunicação nem seu desempenho.
+Não misture bibliotecas de árvores ou perfis diferentes: o estado e os
+layouts dos recursos fazem parte do contrato binário desta linha.
+
+## Validação e limites
+
+A revisão de publicação exige build completo de `llama-server` e
+`test-backend-ops` para os perfis correspondentes, além dos testes CPU de
+recursos e admissão sem modelos externos. Os casos de restore com modelo
+devem receber um GGUF de teste; seus caminhos de exemplo não representam
+instalações reais. Os geradores em `tests/b3` produzem pesos sintéticos, não
+modelos treinados.
+
+Build em máquinas sem GPU não prova execução de kernels, fidelidade,
+serving, AllReduce de dois dispositivos ou segurança de checkpoints
+não confiáveis. Revalidar numericalidade, snapshots, concorrência e
+performance na revisão exata antes de promover a combinação. Não estão
+incluídos experimentos rejeitados de GDN wave64, overlap INT8, compact-mask,
+MTP adaptativo/launch ou prefilter de sampling.
+
+Os snapshots de produção são pessoais e sem suporte. Duas alterações de
+sanitização em `prod/27b-t2443` afastam a árvore publicada do `tree`
+declarado, e só elas:
+
+* `tools/server/tests/unit/test_b2_slot_contract.py`: o diretório padrão do
+  teste de contrato era um caminho de máquina de desenvolvimento; passou a
+  `/tmp/t1977` (o mesmo teste aceita `T1977_ROOT`).
+* `docs/moe-async-experimental.md`: o rótulo do host de teste virou descrição
+  funcional ("host AMD com RX 7900 XT"), sem id de container.
+
+Nenhum arquivo de código-fonte do binário foi alterado por essa limpeza.
