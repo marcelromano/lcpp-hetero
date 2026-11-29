@@ -1,0 +1,115 @@
+# Fork para RTX 3090, AMD MI50 e RX 7900 XT
+
+## Base e escopo
+
+Esta linha deriva do upstream `ggml-org/llama.cpp` (MIT). O `master` mantém a
+série curada sobre `de699957b92f490efebad149665b0dccf127eaff` (base de
+2026-08-01). O histórico upstream permanece intacto; os commits de integração
+não substituem a atribuição aos autores do código de origem.
+
+As branches `prod/*` são snapshots de árvores de produção pessoal, para três
+alvos físicos: **RTX 3090 (sm_86)**, **AMD MI50 (gfx906)** e **RX 7900 XT
+(gfx1100)** emparelhada com duas MI50 (gfx906). Não são releases nem
+validação numérica; ver "Validação e limites".
+
+| branch | árvore de produção | alvo |
+|---|---|---|
+| `prod/mi50-v1` + tag `prod/mi50-t2101` | série curada gfx906 sobre `v1.0.0` | 2× MI50 |
+| `prod/3090-v1` + tag `prod/3090-t2087` | série curada sm86 | RTX 3090 |
+| `prod/multiarch-t2112` | `prod/mi50-v1` + receita multi-arquitetura | MI50 + RX 7900 XT |
+| `prod/35b-t2458` + tag `prod/35b-t2458` | `prod/multiarch-t2112` + 5 patches do par 35B | MI50 + RX 7900 XT (par) |
+| `prod/27b-t2443` + tag `prod/27b-t2443` | snapshot da linha 27B sobre upstream `e626db7ca` | RTX 3090 |
+
+Cada commit de snapshot corresponde à árvore declarada da receita de build do
+fork; o `tree` do git é o mesmo que gera o binário instalado. O topo das
+branches acrescenta apenas este documento e a seção "Sobre este fork" do
+`README`, que não entram no binário.
+
+`prod/27b-t2443` é um snapshot único: a linha interna de desenvolvimento do
+27B (base `2fc2733ca`, 2026-11-28) é publicada achatada sobre o commit upstream
+`e626db7ca` (2026-11-20), porque os commits intermediários carregam histórico
+de trabalho privado. A equivalência com a produção é verificável pelo `tree`
+declarado `7e4a9720820ee28cb93cee320df5635e42eaedf0`, com duas alterações de
+sanitização declaradas em "Validação e limites".
+
+## Origem dos patches
+
+| Patch | Origem e adaptação |
+|---|---|
+| Recursos de memória, checkpoint limitado e restore híbrido | Original deste fork, sobre serialização e memória upstream. Mantém limites de leitura antes de escritas, contabilidade por recurso e snapshots recorrentes. |
+| Estado especulativo | Original: preservação/limpeza da linha oculta MTP e estado Eagle3 nas operações de slot. |
+| Operações de slot e admissão KV | Original: protocolo transacional, fencing, limites por recurso e escopo de admissão. |
+| Sampling esparso e greedy rápido | Original sobre samplers upstream; mantém fallback para cadeias não elegíveis. Não inclui experimentos de prefilter. |
+| Fusões GPU de decode e quantização compartilhada | Original sobre as primitivas upstream; macros opt-in preservam os caminhos comuns. |
+| Tabela MMQ GCN | Backport do [PR #27841](https://github.com/ggml-org/llama.cpp/pull/27841), por thelittlefireman, commit `2df4b9551bbc2e1a4600fb85cf180c91aa3d7a2f`. |
+| Extensões gfx906 | Extensões locais originais: geometria wave64, MMVQ/IQ, LDS/SWAR, reutilização de cargas e tabelas de prefill, sobre o MMQ/vecdot upstream e a tabela GCN acima. A pilha histórica também é usada com o runtime [ML-gfx906](https://github.com/mixa3607/ML-gfx906); não se importa aqui a receita de empacotamento desse projeto. |
+| COLA/estado de convolução | Implementação local. A inspiração explícita no código para a fusão do estado de convolução é [ikawrakow/ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp), não uma importação de seu backend inteiro. |
+| Fusão canais-primeiro do estado de convolução (ikcs) | Implementação local sobre o item acima: matcher e kernel com os strides do layout de replay (par 35B, F-042). |
+| Flash Attention KVQ/GQA | Original: K q8_0, V q4_0, dimensão 256, query quantizada e reuse de tiles GQA. [PR #30792](https://github.com/ggml-org/llama.cpp/pull/30792) e [issue #29935](https://github.com/ggml-org/llama.cpp/issues/29935) são trabalho relacionado, não doadores. |
+| GDN MMA | Backport de [#29353](https://github.com/ggml-org/llama.cpp/pull/29353), commit upstream `62df1815bc053066761f4eac58e288f23778e164`, com origem anterior em qvac-fabric PR257, commit `53f0027d8070715fe9ad2131f3201bb0001d4eed`. Helpers isolados de swizzle/ldmatrix, adaptação local de IDs de estado, replay escalar dos últimos snapshots e produto BF16 low-low opcional. Aviso de copyright ggml preservado. |
+| AllReduce HIP BF16 | Original: staging pinned/copy-only de dois dispositivos, tensores F32 e transporte BF16. Suporte HIP upstream [#27825](https://github.com/ggml-org/llama.cpp/pull/27825) é contexto relacionado; CUDA conserva seu pipeline existente. O arredondamento do parcial remoto não é numericamente exato em F32. |
+| KV span por sequência | Original: seleção de janela, colocação por sequência, máscara e views relativas à janela. |
+| Pré-liberação especulativa e cancelamento de proxy | Originais: liberar cauda obsoleta antes do novo prompt; abortar upstream somente enquanto a requisição está em voo. |
+| Redação de conteúdo e teto de linha de log | Original (F-053/F-084): o snapshot de slot descarta texto de prompt/geração e cada linha de log é limitada a 8 KiB, para não vazar conteúdo de cliente no journal. |
+| Prefiltro top-k no host | Original (F-047): decisão de top-k no host para o decode especulativo, com o caminho comum preservado. |
+| Contadores do prefiltro em `/metrics` | Original (F-112): séries `llamacpp:host_topk_*` a partir do último top-k observado. |
+| 401 atribuível | Original (F-091): a linha de 401 identifica a chave/cliente por `sha256[:12]`, IP e método/rota, sem nunca imprimir o token. |
+| QaSplit adaptativo | Original (F-041): limita o `n_batch` de trabalho misto quando há linha de decode no batch; opt-in por variável de ambiente, produção bit a bit sem ela. |
+| Identidade de layout do estado por slot | Original (t2415): identificador de layout (`ss-<hex>`) no `/slots` e no envelope da operação de slot. |
+| Testes e perfis de build | Integração original deste fork. |
+
+Parte dos kernels foi desenvolvida com auxílio de agentes de IA. Não se
+reivindica exclusividade sobre código upstream ou sobre as ideias citadas.
+A licença MIT em `LICENSE` e os avisos de terceiros existentes foram mantidos.
+
+## Rótulos internos
+
+Comentários e prefixos de log preservam rótulos de desenvolvimento (`tNNNN`,
+`F-###`) e nomes de macro `GGML_EXP_*`/`T20xx`. São referências internas de
+proveniência, mantidas para que a árvore publicada corresponda ao binário de
+produção; não têm semântica pública nem implicam suporte. Renomeá-las exigiria
+rebuild e nova validação da receita.
+
+## Compilação
+
+O snapshot `prod/27b-t2443` foi construído sobre o upstream `e626db7ca` com
+CUDA 12.8 e sm_86, usando a receita de produção do 27B:
+
+```sh
+cmake -S . -B build-27b -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86   -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA_FA=ON -DGGML_CUDA_FA_ALL_QUANTS=OFF   -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_EXAMPLES=OFF   -DLLAMA_BUILD_SERVER=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
+cmake --build build-27b --target llama-server -j3
+```
+
+As branches `prod/35b-t2458` e `prod/multiarch-t2112` usam perfis explícitos
+de CMake (`LLAMA_FORK_TARGET`) que não existem nesta linha; aqui os `-D` acima
+são a receita. `GGML_CUDA_FA_ALL_QUANTS=OFF` mantém só os pares de FA usados
+em produção. Os knobs de runtime (`GGML_COLA`, `GGML_IKCS_TMP`, warm-up de
+decode) continuam com controle por ambiente; nenhum é habilitado em bloco.
+
+## Validação e limites
+
+A revisão de publicação exige build completo de `llama-server` e
+`test-backend-ops` para os perfis correspondentes, além dos testes CPU de
+recursos e admissão sem modelos externos. Os casos de restore com modelo
+devem receber um GGUF de teste; seus caminhos de exemplo não representam
+instalações reais. Os geradores em `tests/b3` produzem pesos sintéticos, não
+modelos treinados.
+
+Build em máquinas sem GPU não prova execução de kernels, fidelidade,
+serving, AllReduce de dois dispositivos ou segurança de checkpoints
+não confiáveis. Revalidar numericalidade, snapshots, concorrência e
+performance na revisão exata antes de promover a combinação. Não estão
+incluídos experimentos rejeitados de GDN wave64, overlap INT8, compact-mask,
+MTP adaptativo/launch ou prefilter de sampling.
+
+Os snapshots de produção são pessoais e sem suporte. Duas alterações de
+sanitização em `prod/27b-t2443` afastam a árvore publicada do `tree`
+declarado, e só elas:
+
+* `tools/server/tests/unit/test_b2_slot_contract.py`: o diretório padrão do
+  teste de contrato era um caminho de máquina de desenvolvimento; passou a
+  `/tmp/t1977` (o mesmo teste aceita `T1977_ROOT`).
+* `docs/moe-async-experimental.md`: o rótulo do host de teste virou descrição
+  funcional ("host AMD com RX 7900 XT"), sem id de container.
+
+Nenhum arquivo de código-fonte do binário foi alterado por essa limpeza.
