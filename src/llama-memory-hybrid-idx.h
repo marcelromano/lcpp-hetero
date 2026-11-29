@@ -33,6 +33,7 @@ public:
                             /* common */
                  uint32_t   n_seq_max,
                  uint32_t   n_rs_seq,
+                     bool   rs_replay,
                      bool   offload,
                      bool   unified,
                             /* layer filters */
@@ -71,6 +72,7 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
+    void state_layout_describe(std::string & out) const override;
 
     //
     // llama_memory_hybrid_idx specific API

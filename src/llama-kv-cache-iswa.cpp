@@ -254,6 +254,15 @@ bool llama_kv_cache_iswa::get_can_shift() const {
            kv_base->get_size() == kv_swa->get_size();
 }
 
+// F-055/t2405: mesma ordem de state_write -- base e depois a janela SWA.
+void llama_kv_cache_iswa::state_layout_describe(std::string & out) const {
+    out += "kv-iswa{base:";
+    kv_base->state_layout_describe(out);
+    out += ";swa:";
+    kv_swa->state_layout_describe(out);
+    out += "}";
+}
+
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     kv_base->state_write(io, seq_id, flags);
     kv_swa ->state_write(io, seq_id, flags);

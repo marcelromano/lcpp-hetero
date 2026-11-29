@@ -60,6 +60,18 @@ public:
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
+    bool hosted() const;
+    ggml_backend_t backend(int32_t il) const;
+    bool async_enabled() const;
+    bool async_active() const;
+    ggml_tensor * async_slots(ggml_context * ctx, ggml_tensor * input, ggml_tensor * ids, int32_t il) const;
+    ggml_tensor * async_merge(ggml_context * ctx, ggml_tensor * hits, int32_t il) const;
+    // begin/finish run only outside scheduler execution; finish after draining.
+    void begin_ubatch(const std::vector<std::vector<int32_t>> & seq);
+    void finish_ubatch(bool cancelled);
+    ggml_tensor * merge(ggml_context * ctx, ggml_tensor * hits, ggml_tensor * misses,
+                        ggml_tensor * cpu_ids, int32_t il) const;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
 private:

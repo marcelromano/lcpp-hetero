@@ -1,5 +1,26 @@
 find_package(Threads REQUIRED)
 
+if (TARGET ggml-cpu)
+    add_executable(test-moe-async-cpu test-moe-async-cpu.cpp)
+    target_compile_features(test-moe-async-cpu PRIVATE cxx_std_17)
+    target_include_directories(test-moe-async-cpu PRIVATE ../src)
+    target_link_libraries(test-moe-async-cpu PRIVATE ggml ggml-cpu)
+    add_test(NAME test-moe-async-cpu COMMAND test-moe-async-cpu)
+endif()
+
+add_executable(test-moe-hosted-state test-moe-hosted-state.cpp)
+target_compile_features(test-moe-hosted-state PRIVATE cxx_std_17)
+target_include_directories(test-moe-hosted-state PRIVATE ../ggml/include)
+target_link_libraries(test-moe-hosted-state PRIVATE Threads::Threads)
+add_test(NAME test-moe-hosted-state COMMAND test-moe-hosted-state)
+
+add_executable(test-moe-arena-store test-moe-arena-store.cpp)
+target_compile_features(test-moe-arena-store PRIVATE cxx_std_17)
+add_test(NAME test-moe-arena-store COMMAND test-moe-arena-store)
+add_executable(test-moe-arena test-moe-arena.cpp)
+target_compile_features(test-moe-arena PRIVATE cxx_std_17)
+add_test(NAME test-moe-arena COMMAND test-moe-arena 20 2000)
+
 llama_add_compile_flags()
 
 # Optional args:
@@ -180,6 +201,20 @@ set(LLAMA_CONTEXT_TEST_SRC
     llama-context/test-util.cpp
 )
 llama_build(${LLAMA_CONTEXT_TEST_SRC})
+# run manually with -m <synthetic hybrid gguf> (gen_synth_hybrid.py)
+llama_build(test-hybrid-state.cpp)
+llama_build(test-device-checkpoint.cpp)
+llama_build(test-checkpoint-plan.cpp)
+llama_build(test-ckpt-roundtrip.cpp)
+set(LLAMA_B2_TEST_ATTN_MODEL "" CACHE FILEPATH "Synthetic attention fixture for block-2 model-dependent tests")
+llama_build_and_test(test-kv-admission-components.cpp ../tools/server/kv_planner.cpp)
+llama_build_and_test(test-kv-admission-restore-plan.cpp ../tools/server/kv_planner.cpp)
+llama_build_and_test(test-kv-admission-restore-bridge.cpp ../tools/server/kv_planner.cpp)
+target_include_directories(test-kv-admission-restore-bridge PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+llama_build(test-kv-admission-two-contexts.cpp ../tools/server/kv_planner.cpp)
+if (LLAMA_B2_TEST_ATTN_MODEL)
+    add_test(NAME test-kv-admission-two-contexts COMMAND test-kv-admission-two-contexts ${LLAMA_B2_TEST_ATTN_MODEL})
+endif()
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
@@ -192,6 +227,14 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    # F-055/t2405: identificador de layout do estado. A parte 1/2 precisa da fixture sintetica
+    # de atencao (LLAMA_B2_TEST_ATTN_MODEL, mesma dos testes de kv-admission); a parte 3
+    # (rotacao) roda so com o modelo criado em memoria.
+    llama_build(test-state-layout-id.cpp)
+    target_include_directories(test-state-layout-id PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    if (LLAMA_B2_TEST_ATTN_MODEL)
+        add_test(NAME test-state-layout-id COMMAND test-state-layout-id ${LLAMA_B2_TEST_ATTN_MODEL})
+    endif()
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
@@ -350,6 +393,7 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
+llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
@@ -435,6 +479,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
+    llama_build_and_test(test-meta-allreduce.cpp  LABEL "behavior backend"  LINK ggml)
 endif()
 
 llama_build(test-export-graph-ops.cpp)
@@ -442,3 +487,20 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+llama_build(test-memory-resource-capacity.cpp)
+llama_build(test-recurrent-resource-capacity.cpp)
+target_include_directories(test-recurrent-resource-capacity PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+llama_build(test-memory-resource-composition.cpp)
+target_include_directories(test-memory-resource-composition PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+
+llama_build(test-kv-admission-bounded-reader.cpp)
+llama_build(test-kv-admission-r4-r5.cpp ../tools/server/kv_planner.cpp)
+if (LLAMA_B2_TEST_ATTN_MODEL)
+    add_test(NAME test-kv-admission-bounded-reader COMMAND test-kv-admission-bounded-reader ${LLAMA_B2_TEST_ATTN_MODEL} ${CMAKE_BINARY_DIR})
+    add_test(NAME test-kv-admission-r4-r5 COMMAND test-kv-admission-r4-r5 ${LLAMA_B2_TEST_ATTN_MODEL} ${CMAKE_BINARY_DIR})
+endif()
+
+
+llama_build_and_test(test-kv-admission-recurrent-reader.cpp)
+target_include_directories(test-kv-admission-recurrent-reader PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)

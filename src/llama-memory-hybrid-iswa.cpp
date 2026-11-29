@@ -59,6 +59,7 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
         rs_size,
         n_seq_max,
         n_rs_seq,
+        false,
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recr(il); }
             : filter_recr
@@ -191,6 +192,15 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_iswa::memory_br
         mb[buft_size.first] += buft_size.second;
     }
     return mb;
+}
+
+// F-055/t2405: mesma ordem de state_write -- atencao (ISWA) e depois recorrente.
+void llama_memory_hybrid_iswa::state_layout_describe(std::string & out) const {
+    out += "hybrid-iswa{";
+    mem_attn->state_layout_describe(out);
+    out += ";";
+    mem_recr->state_layout_describe(out);
+    out += "}";
 }
 
 void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {

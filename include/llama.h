@@ -46,7 +46,13 @@
 #define LLAMA_SESSION_VERSION 11
 
 #define LLAMA_STATE_SEQ_MAGIC   LLAMA_FILE_MAGIC_GGSQ
-#define LLAMA_STATE_SEQ_VERSION 4
+// 5 (t2405/F-055): o cabecalho do arquivo passa a levar o identificador de layout do estado.
+// Arquivos v4 (sem o identificador) sao recusados pelo teste de versao, como antes.
+#define LLAMA_STATE_SEQ_VERSION 5
+// Sobe a cada mudanca no layout serializado por llama_state_seq_* que a versao do container
+// nao capture (ex.: ordem/estrutura dos blocos por camada). Entra no identificador derivado
+// publicado em `state_contract` (pool-proxy) -- ver src/llama-state-layout.h.
+#define LLAMA_STATE_SEQ_SCHEMA_REV 1
 
 #ifdef __cplusplus
 extern "C" {
@@ -466,6 +472,15 @@ extern "C" {
         const struct llama_model_tensor_override * tt_overrides;    // pointer to tensor overrides
         const int32_t * prune_layers;                               // pointer to layer indices to prune
         size_t max_buf_size;                                        // max bytes of tensor rows kept in memory at once, 0 = default (8 GiB)
+        const struct llama_model_imatrix_data * activations;        // pointer to activations data
+        const struct llama_model_imatrix_data * statistics;         // pointer to statistics data
+        const char * const * stats_schema;                          // pointer to statistics schema names
+        float target_bpw;                                           // target bits per weight (bpw)
+        int64_t target_size;                                        // target file size in bytes
+        const char * state_file;                                    // pointer to bpw state file
+        const enum ggml_type * target_exclude;                      // pointer to excluded GGML_TYPEs
+        ggml_abort_callback abort_callback;                         // callback to abort quantization
+        void * abort_callback_data;                                 // pointer to user data for abort_callback
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {
@@ -838,6 +853,43 @@ extern "C" {
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
+    // Physical attention-KV occupancy for the stream holding seq_id.
+    // This is an observation, not an admission lease or total hybrid memory.
+    // Call from the same thread that mutates memory. Unsupported layouts return false.
+    struct llama_memory_seq_capacity {
+        uint32_t stream_id;
+        uint32_t stream_count;
+        uint32_t capacity_cells;
+        uint32_t used_cells;
+        uint32_t seq_cells;
+        uint32_t seq_exclusive_cells;
+    };
+    LLAMA_API bool llama_memory_get_seq_capacity(
+            llama_memory_t mem, llama_seq_id seq_id, struct llama_memory_seq_capacity * out);
+
+    // Physical resources owned by the actual memory object. Recurrent row counts
+    // multiply occupied/available cells by recurrent_rollback_groups; groups are
+    // preallocated state rows, not tokens. A hybrid result is atomic: both known
+    // flags are set together or the whole result is unknown. Counts are observations,
+    // not reservations. Call on the memory's engine thread.
+    struct llama_memory_resource_capacity {
+        bool attention_known;
+        uint32_t attention_stream_id;
+        uint32_t attention_stream_count;
+        uint32_t attention_capacity_cells;
+        uint32_t attention_used_cells;
+        uint32_t attention_seq_cells;
+        uint32_t attention_seq_exclusive_cells;
+        bool recurrent_known;
+        uint32_t recurrent_capacity_rows;
+        uint32_t recurrent_used_rows;
+        uint32_t recurrent_seq_rows;
+        uint32_t recurrent_seq_exclusive_rows;
+        uint32_t recurrent_rollback_groups;
+    };
+    LLAMA_API bool llama_memory_get_resource_capacity(
+            llama_memory_t mem, llama_seq_id seq_id, struct llama_memory_resource_capacity * out, size_t out_size);
+
     //
     // State / sessions
     //
@@ -914,6 +966,52 @@ extern "C" {
                           size_t   n_token_capacity,
                           size_t * n_token_count_out);
 
+    // F-055/t2405: identificador deterministico do layout do estado sequencial.
+    //
+    // Deriva do formato efetivo (versao do container, LLAMA_STATE_SEQ_SCHEMA_REV, arquitetura,
+    // tipos/tamanhos de K/V/S por camada, transposicao de V, rotacao de atencao, streams) e nao
+    // do nome do build. Muda sempre que `llama_state_seq_*` muda de layout, inclusive quando o
+    // `LLAMA_STATE_SEQ_VERSION` nao sobe. O servidor publica o valor em
+    // `state_contract.state_layout` e no sufixo de `kv_layout`; o blob salvo leva o mesmo valor
+    // no cabecalho e o loader recusa um arquivo de layout diferente antes de tocar no destino.
+    //
+    // Devolve uma string "ss-<16 hex>" (ponteiro com a vida do contexto) ou NULL sem contexto.
+    LLAMA_API const char * llama_state_seq_layout_id(const struct llama_context * ctx);
+    // Mesmo valor do cabecalho do blob (FNV-1a 64 do descritor do layout); 0 sem contexto.
+    LLAMA_API uint64_t llama_state_seq_layout_hash(const struct llama_context * ctx);
+    // Descritor canonico do layout (diagnostico e testes); NULL sem contexto.
+    LLAMA_API const char * llama_state_seq_layout_descriptor(const struct llama_context * ctx);
+    // F-082/t2412: motivo da ultima recusa de restore de estado sequencial ("" = nenhuma).
+    // Recomeca vazio a cada load; o ponteiro vale enquanto o contexto viver.
+    LLAMA_API const char * llama_state_seq_restore_error(const struct llama_context * ctx);
+
+
+    // per-operation engine authority, carried by the real I/O object through
+    // hybrid/attention/recurrent readers. Kind 0=attention cells, 1=recurrent rows.
+    // Caller retains its native reservation until this call's output fence.
+    struct llama_state_seq_limits {
+        void * user;
+        bool (*consume)(void * user, uint32_t kind, uint32_t stream, uint64_t count);
+        // Called once after immutable snapshot validation, before replacement.
+        void (*before_replace)(void * user);
+        uint64_t max_tensor_bytes;
+        uint64_t max_snapshot_bytes; // 0 selects the derived physical-format bound
+        // Trusted native fault hook for CPU fixtures; never populated by HTTP.
+        bool (*before_tensor_write)(void * user, uint64_t cumulative_bytes);
+        uint64_t clear_count;
+        uint64_t allocation_count;
+        uint64_t fence_count;
+        bool mutation_started;
+        bool limit_refused;
+    };
+    LLAMA_API size_t llama_state_seq_load_file_bounded(
+            struct llama_context * ctx, const char * filepath, llama_seq_id dest_seq_id,
+            llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out,
+            struct llama_state_seq_limits * limits);
+    // Sum of the real memory module's allocated buffer bytes; zero=unknown.
+    LLAMA_API uint64_t llama_state_seq_restore_tensor_capacity(struct llama_context * ctx);
+    LLAMA_API uint64_t llama_state_seq_restore_file_capacity(struct llama_context * ctx, llama_seq_id seq);
+
 #define LLAMA_STATE_SEQ_FLAGS_NONE 0
 
 // for backwards-compat
@@ -927,6 +1025,23 @@ extern "C" {
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
 
     typedef uint32_t llama_state_seq_flags;
+
+    // Context-owned bounded pool per source sequence. A lease remains valid across checkpoint
+    // copies and context destruction; release it before its storage can be reused.
+    struct llama_state_seq_device;
+    LLAMA_API struct llama_state_seq_device * llama_state_seq_device_acquire(
+            struct llama_context * ctx, llama_seq_id seq_id, size_t limit);
+    LLAMA_API void llama_state_seq_device_free(struct llama_state_seq_device * device);
+    LLAMA_API size_t llama_state_seq_device_get(
+            struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id,
+            llama_state_seq_flags flags, struct llama_state_seq_device * device);
+    LLAMA_API size_t llama_state_seq_device_set(
+            struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id,
+            llama_state_seq_flags flags, const struct llama_state_seq_device * device);
+    // dst == NULL queries the host-format size; otherwise materialize without touching live state.
+    LLAMA_API size_t llama_state_seq_device_to_host(
+            const struct llama_state_seq_device * device, const uint8_t * src, size_t size,
+            uint8_t * dst, size_t capacity);
 
     LLAMA_API size_t llama_state_seq_get_size_ext(
             struct llama_context * ctx,

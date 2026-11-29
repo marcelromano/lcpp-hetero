@@ -7,13 +7,65 @@
 
 // Kernel config struct - passed by value to CUDA kernel
 struct topk_moe_config {
-    bool use_sigmoid;
-    bool use_sqrt_softplus;
-    bool with_norm;
-    bool delayed_softmax;
-    int  n_groups;
-    int  n_group_used;
+    bool  use_sigmoid;
+    bool  use_sqrt_softplus;
+    bool  with_norm;
+    bool  delayed_softmax;
+    int   n_groups;
+    int   n_group_used;
+    float norm_bias;
 };
+
+#if defined(GGML_EXP_SK_TOPK) && defined(GGML_USE_HIP) && defined(__gfx906__)
+#define GGML_SK_TOPK_DPP
+#define GGML_SK_TOPK_MAX_ROWS 16
+//  (GGML_EXP_SK_TOPK): the reductions of this kernel are chains of ds_bpermute (shfl_xor). With one row per
+// token and 8 sequential argmax rounds, ~50 dependent cross-lane round trips set the kernel time (~15 us per call).
+// DPP (quad_perm, row_half_mirror, row_mirror) + one ds_swizzle (lane ^ 16) reduce each 32-lane logical warp
+// without an address round trip. The order used is a total order (value desc, expert index asc), so the winner
+// (and every output) is bit-identical to the shfl_xor version regardless of the reduction tree.
+template <int ctrl>
+static __device__ __forceinline__ int sk_topk_dpp(const int v) {
+    return __builtin_amdgcn_update_dpp(0, v, ctrl, 0xF, 0xF, false);
+}
+
+static __device__ __forceinline__ bool sk_topk_better(const float v, const int e, const float bv, const int be) {
+    return v > bv || (v == bv && e < be);
+}
+
+template <int ctrl>
+static __device__ __forceinline__ void sk_topk_argmax_step(float & v, int & e) {
+    const float ov = __int_as_float(sk_topk_dpp<ctrl>(__float_as_int(v)));
+    const int   oe = sk_topk_dpp<ctrl>(e);
+    if (sk_topk_better(ov, oe, v, e)) {
+        v = ov;
+        e = oe;
+    }
+}
+
+// all-reduce over the 32 lanes of a logical warp (lanes 0-31 or 32-63 of the wave64)
+static __device__ __forceinline__ void sk_topk_argmax32(float & v, int & e) {
+    sk_topk_argmax_step<0xB1>(v, e);  // quad_perm [1,0,3,2]
+    sk_topk_argmax_step<0x4E>(v, e);  // quad_perm [2,3,0,1]
+    sk_topk_argmax_step<0x141>(v, e); // row_half_mirror
+    sk_topk_argmax_step<0x140>(v, e); // row_mirror
+    const float ov = __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F)); // lane ^ 16
+    const int   oe = __builtin_amdgcn_ds_swizzle(e, 0x401F);
+    if (sk_topk_better(ov, oe, v, e)) {
+        v = ov;
+        e = oe;
+    }
+}
+
+static __device__ __forceinline__ float sk_topk_max32(float x) {
+    x = fmaxf(x, __int_as_float(sk_topk_dpp<0xB1>(__float_as_int(x))));
+    x = fmaxf(x, __int_as_float(sk_topk_dpp<0x4E>(__float_as_int(x))));
+    x = fmaxf(x, __int_as_float(sk_topk_dpp<0x141>(__float_as_int(x))));
+    x = fmaxf(x, __int_as_float(sk_topk_dpp<0x140>(__float_as_int(x))));
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401F)));
+    return x;
+}
+#endif // GGML_EXP_SK_TOPK
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
 template <int experts_per_thread, bool use_limit>
@@ -31,7 +83,12 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
         }
     }
 
+#ifdef GGML_SK_TOPK_DPP
+    // max is exact in any order; blockDim.y rows share the wave, the reduction stays inside each 32-lane half
+    max_val = sk_topk_max32(max_val);
+#else
     max_val = warp_reduce_max<warp_size>(max_val);
+#endif // GGML_SK_TOPK_DPP
 
     float sum = 0.f;
 
@@ -305,6 +362,12 @@ __global__ void topk_moe_cuda(const float *         logits,
                 }
             }
 
+#ifdef GGML_SK_TOPK_DPP
+            if (n_rows <= GGML_SK_TOPK_MAX_ROWS) {
+                sk_topk_argmax32(max_val, max_expert);
+            } else
+#endif // GGML_SK_TOPK_DPP
+            {
 #pragma unroll
             for (int mask = warp_size / 2; mask > 0; mask /= 2) {
                 const float val    = ggml_cuda_shfl_xor(max_val, mask, warp_size);
@@ -313,6 +376,7 @@ __global__ void topk_moe_cuda(const float *         logits,
                     max_val    = val;
                     max_expert = expert;
                 }
+            }
             }
 
             if ((max_expert & (warp_size - 1)) == threadIdx.x) {
@@ -334,7 +398,7 @@ __global__ void topk_moe_cuda(const float *         logits,
 
     if (config.with_norm) {
         wt_sum              = warp_reduce_sum<warp_size>(wt_sum);
-        wt_sum              = max(wt_sum, clamp_val);
+        wt_sum              = max(wt_sum, clamp_val) + config.norm_bias;
         const float inv_sum = 1.0f / wt_sum;
 
         for (int i = 0; i < experts_per_thread; i++) {
@@ -438,7 +502,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
                            const ggml_tensor *             logits,
                            ggml_tensor *                   weights,
                            ggml_tensor *                   ids,
-                           const ggml_tensor *             clamp,
+                           const ggml_tensor *             denom,
                            const ggml_tensor *             scale,
                            const ggml_tensor *             bias,
                            const ggml_cuda_topk_moe_args & args) {
@@ -460,11 +524,15 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
 
     const int n_expert_used = weights->ne[1];
 
-    const bool with_norm = clamp != nullptr;
+    const bool with_norm = denom != nullptr;
 
+    // the sum is clamped from below (CLAMP) or gets an additive bias (SCALE with scale 1)
     float clamp_val = -INFINITY;
-    if (clamp) {
-        clamp_val = ggml_get_op_params_f32(clamp, 0);
+    float norm_bias = 0.0f;
+    if (denom && denom->op == GGML_OP_SCALE) {
+        norm_bias = ggml_get_op_params_f32(denom, 1);
+    } else if (denom) {
+        clamp_val = ggml_get_op_params_f32(denom, 0);
     }
 
     topk_moe_config config;
@@ -474,6 +542,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.delayed_softmax   = args.delayed_softmax;
     config.n_groups          = args.n_groups;
     config.n_group_used      = args.n_group_used;
+    config.norm_bias         = norm_bias;
 
     if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,

@@ -6,7 +6,11 @@
 #include "mtmd.h"
 
 #include <array>
+#include <cctype>
 #include <climits>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstdarg>
 #include <cinttypes>
@@ -598,6 +602,7 @@ enum projector_type {
     PROJECTOR_TYPE_NEMOTRON_V2_VL,
     PROJECTOR_TYPE_NEMOTRON_OMNI,
     PROJECTOR_TYPE_HUNYUANVL,
+    PROJECTOR_TYPE_HY_V4_FLASH,
     PROJECTOR_TYPE_PARAKEET,
     PROJECTOR_TYPE_EXAONE4_5,
     PROJECTOR_TYPE_MINICPMV4_6,
@@ -614,6 +619,8 @@ enum projector_type {
     PROJECTOR_TYPE_QWEN3TTS_GEN,
     PROJECTOR_TYPE_POCKETTTS_SPKENC,
     PROJECTOR_TYPE_POCKETTTS_GEN,
+    PROJECTOR_TYPE_MOSHI,
+    PROJECTOR_TYPE_MOSHI_GEN,
     PROJECTOR_TYPE_SOPRANO,
     PROJECTOR_TYPE_KOKORO,
     PROJECTOR_TYPE_TINY_VOCA,
@@ -699,6 +706,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_NEMOTRON_OMNI,     "nemotron_omni"},
     { PROJECTOR_TYPE_EXAONE4_5,         "exaone4_5"},
     { PROJECTOR_TYPE_HUNYUANVL,         "hunyuanvl"},
+    { PROJECTOR_TYPE_HY_V4_FLASH,       "hy_v4_flash"},
     { PROJECTOR_TYPE_MINICPMV4_6,       "minicpmv4_6"},
     { PROJECTOR_TYPE_MINICPMV4_7,       "minicpmv4_7"},
     { PROJECTOR_TYPE_MINICPM_OCR_1_0,   "minicpm_ocr_1_0"},
@@ -714,6 +722,8 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_QWEN3TTS_GEN,      "qwen3tts_gen"},
     { PROJECTOR_TYPE_POCKETTTS_SPKENC,  "pockettts_spkenc"},
     { PROJECTOR_TYPE_POCKETTTS_GEN,     "pockettts_gen"},
+    { PROJECTOR_TYPE_MOSHI,             "moshi"},
+    { PROJECTOR_TYPE_MOSHI_GEN,         "moshi_gen"},
     { PROJECTOR_TYPE_SOPRANO,           "soprano"},
     { PROJECTOR_TYPE_KOKORO,            "kokoro"},
     { PROJECTOR_TYPE_TINY_VOCA,         "tiny_voca"},
@@ -1069,6 +1079,40 @@ static void mtmd_log_internal(enum ggml_log_level level, const char * format, ..
 #define LOG_WRN(...) mtmd_log_internal(GGML_LOG_LEVEL_WARN,  __VA_ARGS__)
 #define LOG_ERR(...) mtmd_log_internal(GGML_LOG_LEVEL_ERROR, __VA_ARGS__)
 #define LOG_CNT(...) mtmd_log_internal(GGML_LOG_LEVEL_CONT,  __VA_ARGS__)
+
+// --- log content redaction (F-053, t2411) --------------------------------------------------
+// libmtmd must NOT link against llama-common (see tools/mtmd/CMakeLists.txt), so this mirrors
+// common_log_redact_content(): same knob (LLAMA_LOG_NO_CONTENT, default ON) and same output
+// format "<len=N hash=XXXXXXXX...>". Used by the tokenizer log sites that print client/model
+// text (e.g. `add_text: <rendered chat prompt>`).
+inline bool mtmd_log_no_content() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("LLAMA_LOG_NO_CONTENT");
+        if (v == nullptr || *v == '\0') {
+            return true;
+        }
+        std::string s(v);
+        for (char & c : s) {
+            c = (char) std::tolower((unsigned char) c);
+        }
+        return !(s == "0" || s == "false" || s == "off" || s == "no");
+    }();
+    return enabled;
+}
+
+inline std::string mtmd_log_redact_content(const std::string & content) {
+    if (!mtmd_log_no_content()) {
+        return content;
+    }
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : content) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    char buf[80];
+    std::snprintf(buf, sizeof(buf), "<len=%zu hash=%016" PRIx64 ">", content.size(), h);
+    return std::string(buf);
+}
 
 //
 // cpp wrappers

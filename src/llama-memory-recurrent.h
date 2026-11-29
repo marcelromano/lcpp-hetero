@@ -25,6 +25,7 @@ public:
                      uint32_t   mem_size,
                      uint32_t   n_seq_max,
                      uint32_t   n_rs_seq,
+                         bool   rs_replay,
         const layer_filter_cb & filter);
 
     ~llama_memory_recurrent() = default;
@@ -61,11 +62,13 @@ public:
     bool find_slot(const llama_ubatch & ubatch);
 
     bool get_can_shift() const override;
+    bool get_resource_capacity(llama_seq_id seq_id, llama_memory_resource_capacity & out) const override;
 
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
+    void state_layout_describe(std::string & out) const override;
 
     uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
     uint32_t size = 0; // total number of cells, shared across all sequences
@@ -76,6 +79,9 @@ public:
 
     // per-seq rollback index
     std::vector<uint32_t> rs_idx;
+
+    // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch
+    bool rs_replay = false;
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
@@ -93,8 +99,12 @@ public:
         int32_t   tail = -1;
 
         // largest rollback whose snapshot the last ubatch guarantees: a ubatch of n <= n_rs_seq + 1 tokens
-        // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_gated_delta_net)
+        // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_ssm_scan)
         uint32_t rs_max = 0;
+
+        // rs_replay: valid tokens in the pending rows, and the pending tokens the current ubatch replays
+        uint32_t rs_pend = 0;
+        uint32_t rs_rep  = 0;
 
         std::set<llama_seq_id> seq_id;
 
@@ -118,6 +128,10 @@ public:
     std::vector<ggml_tensor *> s_l;
     // a second conv history that must stay replicated across devices, so it cannot share the r row
     std::vector<ggml_tensor *> p_l;
+    // rs_replay pending gdn inputs: k, v, and the gates then the betas
+    std::vector<ggml_tensor *> spk_l;
+    std::vector<ggml_tensor *> spv_l;
+    std::vector<ggml_tensor *> spgb_l;
 
 private:
     //const llama_model & model;
@@ -184,8 +198,14 @@ public:
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;
     ggml_tensor * get_p_l(int32_t il) const;
+    ggml_tensor * get_spk_l (int32_t il) const;
+    ggml_tensor * get_spv_l (int32_t il) const;
+    ggml_tensor * get_spgb_l(int32_t il) const;
 
     int32_t s_copy(int i) const;
+
+    bool     get_rs_replay() const;
+    uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
 
 private:
     const llama_memory_status status;

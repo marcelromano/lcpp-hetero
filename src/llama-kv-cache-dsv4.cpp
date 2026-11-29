@@ -1712,6 +1712,22 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsv4::memory_breakdo
     return mb;
 }
 
+// F-055/t2405: mesma ordem de state_write -- cabecalho DSV4, kv_raw, os K de csa/hca/lid
+// (somente no modo FULL) e os planos comprimidos.
+void llama_kv_cache_dsv4::state_layout_describe(std::string & out) const {
+    out += "kv-dsv4{magic=" + std::to_string(DSV4_STATE_MAGIC)
+         + ";version=" + std::to_string(DSV4_STATE_VERSION)
+         + ";raw:";
+    kv_raw->state_layout_describe(out);
+    out += ";csa:" + std::to_string(csa_state->get_ratio()) + "/" + std::to_string(csa_state->get_n_rows());
+    out += ";hca:" + std::to_string(hca_state->get_ratio()) + "/" + std::to_string(hca_state->get_n_rows());
+    out += ";lid:" + std::to_string(lid_state->get_ratio()) + "/" + std::to_string(lid_state->get_n_rows());
+    out += ";k_csa:" + std::to_string(kv_csa->get_size());
+    out += ";k_hca:" + std::to_string(kv_hca->get_size());
+    out += ";k_lid:" + std::to_string(kv_lid->get_size());
+    out += "}";
+}
+
 void llama_kv_cache_dsv4::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     const bool partial_only = flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
 

@@ -412,6 +412,11 @@ static bool ggml_cuda_is_aligned(const ggml_tensor * tensor, const size_t alignm
            tensor->nb[3] % alignment == 0;
 }
 
+static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t) {
+    return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
+           t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
+}
+
 static constexpr __device__ int ggml_cuda_get_physical_warp_size() {
 #if defined(GGML_USE_HIP) && (defined(__GFX9__) || defined(__GFX8__))
     return 64;
@@ -911,7 +916,7 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     // but CDNA3 supports only e4m3_fnuz (no inf).
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
     const __hip_fp8_e4m3_fnuz xf = *reinterpret_cast<const __hip_fp8_e4m3_fnuz *>(&bits);
-    return static_cast<float>(xf) / 2;
+    return static_cast<float>(xf);
 #else
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP)
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
@@ -1046,6 +1051,12 @@ static const uint3 init_fastdiv_values(uint64_t d_64) {
     uint32_t L = 0;
     while (L < 32 && (uint32_t{ 1 } << L) < d) {
         L++;
+        if (L == 32) {
+            // Shifting uint32_t by 32 to the right is undefined behavior.
+            // On NVIDIA it will produce 0.
+            // On AMD the value by which is shifted is masked with & 31 so it is shifting by 0 bits.
+            GGML_ABORT("undefined behavior in fastdiv");
+        }
     }
 
     uint32_t mp = (uint32_t) ((uint64_t{ 1 } << 32) * ((uint64_t{ 1 } << L) - d) / d + 1);
@@ -1404,10 +1415,22 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    // Whole-token outer graph ownership refcount, pool invalidation epoch, and failure injection hook.
+    uint32_t outer_graph_depth      = 0;
+    uint64_t graph_epoch            = 0;
+    bool     test_fail_next_capture = false;
+
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
     std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+
+    struct uid_key_entry {
+        uint64_t uid = 0;
+        const void * key = nullptr;
+    };
+    static constexpr size_t UID_KEY_CACHE_SIZE = 64;
+    uid_key_entry uid_key_cache[UID_KEY_CACHE_SIZE] = {};
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
@@ -1423,6 +1446,22 @@ struct ggml_backend_cuda_context {
     bool any_cuda_graph_has_instance() const;
 #endif // USE_CUDA_GRAPH
 
+#ifdef GGML_EXP_COLA
+    // : q8_1 activations produced by the fused norm (kept until the next fused norm / end of graph)
+    void *              cola_q8_buf  = nullptr;
+    const ggml_tensor * cola_q8_src1 = nullptr;
+    int64_t             cola_q8_ne0  = 0;
+    int64_t             cola_q8_ne1  = 0;
+    void *              cola_scratch  = nullptr;   // completion counter + parked results of the gates kernel
+    void *              ikcs_scratch  = nullptr;   // scratch for ikcs when act overlaps st/w/qkv (GGML_IKCS_TMP)
+    size_t              ikcs_capacity = 0;
+#endif
+
+#if defined(GGML_USE_HIP)
+    // A graph queued on the stream waits for the MoE async dispatcher (k_moe_async_split_wait):
+    // route pinned host copies through compute kernels instead of the shared SDMA ring.
+    bool split_wait_queued = false;
+#endif
     explicit ggml_backend_cuda_context(int device);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;

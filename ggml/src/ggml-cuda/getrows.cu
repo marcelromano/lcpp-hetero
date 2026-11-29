@@ -460,6 +460,101 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+namespace {
+struct replay_gather_segment {
+    const uint32_t * src;
+    uint32_t * dst;
+    int width;
+    int end_block;
+    bool vec;
+};
+
+struct replay_gather_plan {
+    replay_gather_segment seg[5];
+};
+
+// One CTA accesses only one segment. Use integer copies to preserve all F32 bit patterns.
+__global__ void k_get_rows_replay5(replay_gather_plan plan, const int32_t * ids) {
+    int tile = blockIdx.x;
+    int part = 0;
+    while (tile >= plan.seg[part].end_block) {
+        ++part;
+    }
+    if (part != 0) {
+        tile -= plan.seg[part - 1].end_block;
+    }
+    const auto s = plan.seg[part];
+    const int i = tile*blockDim.x + threadIdx.x;
+    const uint32_t * src = s.src + int64_t(ids[blockIdx.y])*s.width;
+    uint32_t * dst = s.dst + int64_t(blockIdx.y)*s.width;
+    if (s.vec) {
+        if (i < s.width/4) {
+            reinterpret_cast<uint4 *>(dst)[i] = reinterpret_cast<const uint4 *>(src)[i];
+        }
+    } else if (i < s.width) {
+        dst[i] = src[i];
+    }
+}
+
+bool replay_gather_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const auto x = reinterpret_cast<uintptr_t>(a->data);
+    const auto y = reinterpret_cast<uintptr_t>(b->data);
+    return x <= y ? y - x < ggml_nbytes(a) : x - y < ggml_nbytes(b);
+}
+}
+
+bool ggml_cuda_try_get_rows_replay5(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes) {
+    if (nodes[0]->op != GGML_OP_GET_ROWS || strcmp(nodes[0]->name, "rs_replay_gather") != 0) {
+        return false;
+    }
+    const auto * ids = nodes[0]->src[1];
+    if (!ids || !ids->data || ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids) ||
+            !ggml_is_vector(ids) || ids->ne[0] <= 0 || ids->ne[0] > UINT16_MAX) {
+        return false;
+    }
+    replay_gather_plan plan{};
+    int end = 0;
+    for (int i = 0; i < 5; ++i) {
+        const auto * dst = nodes[i];
+        const auto * src = dst->src[0];
+        if (dst->op != GGML_OP_GET_ROWS || strcmp(dst->name, "rs_replay_gather") != 0 ||
+                !(dst->flags & GGML_TENSOR_FLAG_COMPUTE) || dst->src[1] != ids || !src ||
+                dst->view_src || !src->data || !dst->data || dst->type != GGML_TYPE_F32 || src->type != GGML_TYPE_F32 ||
+                !ggml_is_matrix(src) || !ggml_is_matrix(dst) || !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) ||
+                src->ne[0] != dst->ne[0] || src->ne[0] <= 0 || src->ne[0] > INT32_MAX/8 || dst->ne[1] != ids->ne[0]) {
+            return false;
+        }
+        const int width = src->ne[0];
+        const bool vec = width % 4 == 0 && reinterpret_cast<uintptr_t>(src->data) % 16 == 0 &&
+                                               reinterpret_cast<uintptr_t>(dst->data) % 16 == 0;
+        const int threads = CUDA_GET_ROWS_BLOCK_SIZE;
+        end += (width/(vec ? 4 : 1) + threads - 1)/threads;
+        plan.seg[i] = {static_cast<const uint32_t *>(src->data), static_cast<uint32_t *>(dst->data), width, end, vec};
+    }
+    // Never collapse an in-place operation, a gather dependency, or an allocator overlap.
+    for (int i = 0; i < 5; ++i) {
+        if (replay_gather_overlap(nodes[i], ids)) {
+            return false;
+        }
+        for (int j = 0; j < 5; ++j) {
+            if (replay_gather_overlap(nodes[i], nodes[j]->src[0]) ||
+                    (i != j && replay_gather_overlap(nodes[i], nodes[j]))) {
+                return false;
+            }
+        }
+    }
+    const dim3 blocks(end, ids->ne[0]);
+    k_get_rows_replay5<<<blocks, CUDA_GET_ROWS_BLOCK_SIZE, 0, ctx.stream()>>>(plan, static_cast<const int32_t *>(ids->data));
+    static const bool trace = [] { const char * e = getenv("GGML_CUDA_RS_REPLAY_TRACE"); return e && atoi(e) == 1; }();
+    if (trace) {
+        GGML_LOG_INFO("rs_replay_gather: fused 5 GET_ROWS (rows=%d widths=%d,%d,%d,%d,%d)\n",
+                int(ids->ne[0]), plan.seg[0].width, plan.seg[1].width, plan.seg[2].width, plan.seg[3].width, plan.seg[4].width);
+    }
+    return true;
+}
+#endif
+
 void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0]; // gradients of forward pass output
     const ggml_tensor * src1 = dst->src[1]; // src1 in forward pass

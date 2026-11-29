@@ -2,6 +2,7 @@
 #include "common.h"
 #include "trie.h"
 #include "unicode.h"
+#include "log.h"
 
 #include <algorithm>
 #include <limits>
@@ -676,8 +677,8 @@ private:
             const auto & node = trie.nodes[idx];
             std::string rejects;
             auto first = true;
-            for (const auto & [cpt, child] : node.children) {
-                std::string c = common_unicode_cpt_to_utf8(cpt);
+            for (const auto & [sym, child] : node.children) {
+                std::string c = common_unicode_cpt_to_utf8(sym.value);
                 rejects += c;
                 if (first) {
                     first = false;
@@ -1046,7 +1047,8 @@ public:
             throw std::invalid_argument("JSON schema conversion failed:\n" + string_join(_errors, "\n"));
         }
         if (!_warnings.empty()) {
-            fprintf(stderr, "WARNING: JSON schema conversion was incomplete: %s\n", string_join(_warnings, "; ").c_str());
+            fprintf(stderr, "WARNING: JSON schema conversion was incomplete: %s\n",
+                    common_log_redact_content(string_join(_warnings, "; ")).c_str());
         }
     }
 

@@ -67,6 +67,8 @@ enum error_type {
     ERROR_TYPE_UNAVAILABLE, // custom error
     ERROR_TYPE_NOT_SUPPORTED, // custom error
     ERROR_TYPE_EXCEED_CONTEXT_SIZE, // custom error
+    ERROR_TYPE_KV_CAPACITY, // custom admission refusal
+    ERROR_TYPE_KV_UNSUPPORTED, // unsupported admission scope
 };
 
 // thin wrapper around common_grammar_trigger with (de)serialization functions
@@ -836,6 +838,9 @@ static inline server_state server_state_from_str(const std::string & str) {
     if (str == "sleeping")    return SERVER_STATE_SLEEPING;
     GGML_ASSERT(false && "invalid server_state string");
 }
+
+// the model name reported by the server: the first alias, else the model's repo or path
+std::string server_get_model_name(const common_params & params);
 
 // the role of this process and, when it is a child of a router, its side of the protocol
 struct server_role {

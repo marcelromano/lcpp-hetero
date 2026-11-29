@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <functional>
+#include <string>
 #include <vector>
 
 struct llama_ubatch;
@@ -132,6 +133,17 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
 
+    // Attention-KV only; derived layouts must explicitly opt in.
+    virtual bool get_seq_capacity(llama_seq_id, llama_memory_seq_capacity & out) const {
+        out = {};
+        return false;
+    }
+
+    virtual bool get_resource_capacity(llama_seq_id, llama_memory_resource_capacity & out) const {
+        out = {};
+        return false;
+    }
+
     //
     // ops
     //
@@ -156,6 +168,17 @@ struct llama_memory_i {
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
+
+    //
+    // state layout identity (F-055/t2405)
+    //
+
+    // Append ao descritor canonico tudo o que muda os bytes de state_write/state_read: ordem
+    // das secoes, tipos/tamanhos por camada e planos opcionais. `state_layout_describe` de um
+    // wrapper (ISWA, hybrid, ...) descreve os filhos NA MESMA ORDEM em que state_write os
+    // escreve. Todo modulo que serializa estado precisa implementar: um layout nao descrito
+    // viraria um mismatch silencioso, exatamente o defeito da t2391.
+    virtual void state_layout_describe(std::string & out) const = 0;
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

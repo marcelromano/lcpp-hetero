@@ -1502,6 +1502,16 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
     }
 }
 
+llama_moe_backing_range llama_model_loader::moe_backing_range(const ggml_tensor * tensor) {
+    const auto & weight = require_weight(ggml_get_name(tensor));
+    if (ggml_nbytes(tensor) != ggml_nbytes(weight.tensor) || !ggml_is_contiguous(tensor)) {
+        throw std::runtime_error("MoE direct backing requires unchanged contiguous weights");
+    }
+    auto & file = moe_backing_files[weight.idx];
+    if (!file) { file = std::make_shared<llama_moe_backing>(files.at(weight.idx)->file_id()); }
+    return {file, weight.offs, ggml_nbytes(tensor)};
+}
+
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
     if (use_mmap || lazy.any()) {

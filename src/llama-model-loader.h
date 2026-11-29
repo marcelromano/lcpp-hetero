@@ -6,6 +6,7 @@
 #include "llama-arch.h"
 #include "llama-hparams.h"
 #include "llama-mmap.h"
+#include "llama-moe-backing.h"
 
 #include "ggml-cpp.h"
 
@@ -114,6 +115,9 @@ struct llama_model_loader {
         std::map<uint32_t, llama_mmap::ranges> ranges;
         std::set<std::string>                  tensors;
     } lazy;
+
+    llama_moe_backing_range moe_backing_range(const ggml_tensor * tensor);
+    std::map<uint16_t, std::shared_ptr<const llama_moe_backing>> moe_backing_files;
 
     llama_files files;
     llama_ftype ftype;

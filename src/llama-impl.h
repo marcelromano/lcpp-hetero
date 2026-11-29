@@ -2,6 +2,11 @@
 
 #include "ggml.h" // for ggml_log_level
 
+#include <cctype>
+#include <cinttypes>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -30,6 +35,39 @@ void llama_log_callback_default(ggml_log_level level, const char * text, void * 
 #define LLAMA_LOG_ERROR(...) llama_log_internal(GGML_LOG_LEVEL_ERROR, __VA_ARGS__)
 #define LLAMA_LOG_DEBUG(...) llama_log_internal(GGML_LOG_LEVEL_DEBUG, __VA_ARGS__)
 #define LLAMA_LOG_CONT(...)  llama_log_internal(GGML_LOG_LEVEL_CONT , __VA_ARGS__)
+
+// --- log content redaction (F-053, t2411) --------------------------------------------------
+// Same knob and output format as common_log_redact_content() in common/log.cpp, for the log
+// sites that live in libllama (which does not link against libllama-common). With
+// LLAMA_LOG_NO_CONTENT unset/!=0 (default) content text becomes "<len=N hash=XXXXXXXX...>".
+inline bool llama_log_no_content() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("LLAMA_LOG_NO_CONTENT");
+        if (v == nullptr || *v == '\0') {
+            return true; // default ON: never echo client/model content into the log
+        }
+        std::string s(v);
+        for (char & c : s) {
+            c = (char) std::tolower((unsigned char) c);
+        }
+        return !(s == "0" || s == "false" || s == "off" || s == "no");
+    }();
+    return enabled;
+}
+
+inline std::string llama_log_redact_content(const std::string & content) {
+    if (!llama_log_no_content()) {
+        return content; // LLAMA_LOG_NO_CONTENT=0: legacy behaviour, content is echoed
+    }
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : content) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    char buf[80];
+    std::snprintf(buf, sizeof(buf), "<len=%zu hash=%016" PRIx64 ">", content.size(), h);
+    return std::string(buf);
+}
 
 //
 // helpers
@@ -95,8 +133,6 @@ struct buffer_view {
         return data && size > 0;
     }
 };
-
-void llama_clear_tensor_data(ggml_tensor * t, size_t offset, size_t size);
 
 void replace_all(std::string & s, const std::string & search, const std::string & replace);
 
