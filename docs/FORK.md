@@ -167,3 +167,54 @@ declarado, e só elas:
   funcional ("host AMD com RX 7900 XT"), sem id de container.
 
 Nenhum arquivo de código-fonte do binário foi alterado por essa limpeza.
+
+## gfx906 decode and small-batch MTP (llama.cpp #31772)
+
+The lane-packed MMVQ design packs `64 / lanes_per_row` rows into each wave64,
+with quant-specific compile-time geometry and, where applicable, multiple
+serial rows per lane. DPP (`quad_perm`, `row_half_mirror`, `row_mirror`),
+`ds_swizzle` and `v_readlane` replace a chain of dependent `ds_bpermute`
+operations. The `__launch_bounds__` waves-per-EU parameter and the optional
+GCN2 V2 waves-per-EU setting constrain the compiler's VGPR allocation; some
+variants also trade occupancy against LDS use. These are controls, not proof
+of unchanged occupancy: no per-kernel occupancy or VGPR measurements were
+recorded. Changing reduction order can change greedy output.
+
+There is no promoted wave64 GDN/MoE speedup to claim for `n_tokens = 2–3`
+with MTP. The chunked WY GDN kernel was a prefill experiment (PP8192 −90.72%,
+PP32768 −78.91%) and was rejected. The separate colthread+DPP decode kernel
+showed +9.41% TG c2 in a follow-up, but failed the quality gate (top-1 0.9094
+against a 0.915 threshold). TG c2 is not a direct measurement for two draft
+tokens. The dedicated MoE decode port regressed TG c1 by 0.97%; production
+keeps the multi-column i-quant MMVQ path on the upstream dispatch for MTP
+verification because model-level quality regressed even though the isolated
+kernel passed. The per-shape graph experiment (`LLAMA_MTP_LAUNCH`) was not
+promoted: RTX 3090 ABBA was +0.05%, and the launch timeline already showed
+overlap. That experiment is separate from MTP itself.
+
+## December production lineage
+
+The 35B HIP build on RX 7900 XT + MI50 moved to the unified engine lineage,
+with checkpoint memory limits, per-slot capacity accounting in unified KV,
+shared prefixes and a fix for byte strides in the gfx906 quantized-V attention
+path. The recorded shared-prefix test with a common system prompt reduced
+TTFT by 60% for the second and third clients and VRAM by 1 GiB per board,
+with identical output in that test. This is not a general decode speedup.
+
+Qwen4 runs on RTX 3090 (CUDA) and on the RX 7900 XT + MI50 pair (HIP).
+The HIP lineage includes masked-V handling on RDNA3 and HIP graph
+re-instantiation rather than updating an existing executable graph. The
+27B RTX 3090 deployment remains on the existing `prod/27b-t2443` lineage.
+These are source descriptions, not a release of the deployed executables.
+
+| Source snapshot | Accelerator | What it captures |
+| --- | --- | --- |
+| `series/hip-35b` | RX 7900 XT (gfx1100) + MI50 (gfx906) | Unified 35B build with the quantized-V byte-stride correction. |
+| `series/qwen4-hip` | RX 7900 XT + MI50 | Qwen4 HIP build with masked-V and executable-graph corrections. |
+| `series/qwen4-cuda` | RTX 3090 (sm_86) | Qwen4 CUDA build with portable slot state across KV stream counts. |
+| `series/inkling-cuda` | RTX 3090 | Inkling CUDA build with odd-K MMQ and warp-based Q8_0 `set_rows`; recorded gains were +5.2% dec512 and +12.5% dec32k for that build comparison. |
+
+Each branch is a curated source snapshot against its upstream base, not a
+mirror of internal commit history. Local build-host references and internal
+experiment notes were removed; no binary is bundled. The older `prod/*`
+branches and tags are not replaced by these refs.

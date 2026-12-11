@@ -145,3 +145,11 @@ The `llama.cpp` project is build on top of the [ggml](https://github.com/ggml-or
 - [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
 - [miniaudio.h](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
 - [subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+
+### Recent production lineage
+
+See [FORK.md](docs/FORK.md#december-production-lineage) for the unified HIP
+35B and Qwen4 CUDA/HIP lineage. Existing `prod/*` snapshots remain unchanged.
+The [gfx906 and MTP notes](docs/FORK.md#gfx906-decode-and-small-batch-mtp-llamacpp-31772)
+explain the lane-packed/DPP design and distinguish rejected GDN/MoE and
+per-shape graph experiments from deployed code.
