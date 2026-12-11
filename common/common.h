@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include "kv-admission-scope.h"
+
 #include "llama-cpp.h"
 
 #include "ggml-opt.h"
@@ -658,9 +660,28 @@ struct common_params {
     int32_t n_threads_http      = -1;    // number of threads to process HTTP requests (TODO: support threadpool)
     int32_t n_cache_reuse       = 0;     // min chunk size to reuse from the cache via KV shifting
     bool    cache_prompt        = true;  // whether to enable prompt caching
+    common_kv_admission_scope kv_admission_scope = common_kv_admission_scope::all;
+    bool kv_admission_restore = false;
+    bool kv_admission = false;
+    std::string slot_operation_owner = "proxy";
+    std::string slot_operation_engine_id;
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
+    // t2761: teto em BYTES dos checkpoints de contexto por slot (0 = desligado, so' a contagem
+    // acima vale, como antes). Com N>0 o engine retem no maximo floor(N / tamanho_de_um_checkpoint)
+    // checkpoints; o tamanho de um checkpoint e' medido no boot (geometria, nao conteudo) e sai no
+    // `/slots` (`ckpt_unit_bytes`, `ckpt_cap`). O menor dos dois tetos vence.
+    int32_t checkpoint_cache_mib = 0;
+    // t2761: quantos checkpoints vao anexados ao save de slot do handoff (v4). -1 = todos (hoje),
+    // 0 = nenhum (o blob deixa de carregar +208 MiB/save no 35B), N>0 = os N mais novos.
+    int32_t slot_save_checkpoints = -1;
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
+    // t2774 (P3): reuso de prefixo entre slots por COMPARTILHAMENTO de celulas no KV unificado.
+    // N = minimo de tokens compartilhaveis para valer a pena; 0 = desligado (kill switch do
+    // default). So entra com `--kv-unified` e sem `ctx_shift`: o deslocamento de posicoes e' por
+    // sequencia e quebraria o compartilhamento. O estado recorrente/SWA na fronteira vem de um
+    // checkpoint de contexto do slot doador (PARTIAL_ONLY).
+    int32_t prefix_share_min = 0;
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
@@ -1180,6 +1201,14 @@ struct common_batch {
     int32_t size() const { return (int32_t) tokens.size(); }
 };
 
+// t2052/t2726: short decode warm-up at startup (default LLAMA_DECODE_WARMUP=8 single-token
+// steps plus the usual verify depths 2..5). Writes only temporary positions to seq 0 and clears
+// the memory right after, so slots/KV/outputs are untouched; it exists to pay the graph
+// capture/instantiation of the decode and verify shapes before the first request instead of
+// inside its predicted_ms. n_steps < 0 reads LLAMA_DECODE_WARMUP (0 disables = kill switch);
+// all_no_output marks every entry without logits.
+void common_decode_warmup(struct llama_context * ctx, int n_steps = -1, bool all_no_output = false);
+
 // create a single-sequence batch from a list of tokens
 // positions continue from the memory, last token always have output_logits set to true
 common_batch common_batch_get_one(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens);
@@ -1352,6 +1381,11 @@ struct common_prompt_checkpoint {
 
     common_state_data data_tgt;
     common_state_data data_dft;
+
+    // t2696: captura do checkpoint na VRAM (opt-in por LLAMA_CTX_CHECKPOINTS_DEVICE); quando o banco
+    // é recusado o checkpoint fica na host memory, como antes.
+    std::shared_ptr<llama_state_seq_device> device_tgt;
+    std::shared_ptr<llama_state_seq_device> device_dft;
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)

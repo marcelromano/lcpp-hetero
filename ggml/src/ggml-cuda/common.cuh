@@ -1444,6 +1444,18 @@ struct ggml_backend_cuda_context {
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
+#ifdef GGML_EXP_COLA
+    // t2692: q8_1 blocks produced by the glued norm/activation kernels (cola-q8.cu) and the tensor
+    // they belong to, so the following mul_mat_vec_q skips its own quantize kernel (production cola_q8_*)
+    void *              cola_q8_buf  = nullptr;
+    const ggml_tensor * cola_q8_src1 = nullptr;
+    int64_t             cola_q8_ne0  = 0;
+    int64_t             cola_q8_ne1  = 0;
+    // t2692: staging buffer of the fused conv-state kernel when the output aliases an input (ikcs-cf.cu)
+    void *              ikcs_scratch  = nullptr;
+    size_t              ikcs_capacity = 0;
+#endif
+
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
@@ -1453,6 +1465,12 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+
+    // Whole-token outer graph ownership refcount, pool invalidation epoch and failure injection hook
+    // (t2090/t2027: provedor dos procs do backend meta; llama-context consome via proc_address).
+    uint32_t outer_graph_depth      = 0;
+    uint64_t graph_epoch            = 0;
+    bool     test_fail_next_capture = false;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context

@@ -8,6 +8,10 @@
 #define LLAMA_MAX_SEQ 256
 
 struct llama_cparams {
+    // Internal CPU C0 fixture. Zero keeps the ordinary graph and memory.
+    uint32_t c0_pp_cut = 0;
+    bool c0_pp_tail = false;
+
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
     uint32_t n_batch;
@@ -51,6 +55,9 @@ struct llama_cparams {
     bool no_perf;
     bool op_offload;
     bool kv_unified;
+    // t2772: capacidade por slot (celulas de KV) contra a qual a reserva dos planos privados do
+    // C1 e' feita quando kv_unified esta ligado (0 = sem teto, comportamento de antes)
+    uint32_t kv_unified_per_slot;
     bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()

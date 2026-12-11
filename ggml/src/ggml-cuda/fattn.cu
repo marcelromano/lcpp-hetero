@@ -4,6 +4,20 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include "fattn-b4.cuh"
+#include "fattn-p906k.cuh"
+
+// t2687 (port de t2003/t1984 da producao): o kernel block-b4 de decode/verify
+// (fattn-vec-lc.cuh, gfx906) ja estava nesta pilha mas so era alcancavel por GGML_FA_B4=1.
+// A producao o chama do despacho principal para lotes de 1..8 tokens com
+// n_kv >= GGML_FA_LC_MIN_KV; mesmo gancho aqui. So HIP por construcao.
+#if defined(GGML_USE_HIP) && !defined(GGML_EXP_FA_LC)
+#define GGML_EXP_FA_LC
+#endif
+#include "fattn-vec-lc.cuh"
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 
 #if !defined(GGML_USE_MUSA)
 
@@ -919,15 +933,64 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+// Opt-in diagnostic (default off, no tensor data): why the selector picked this kernel, plus the
+// shape/type inputs. `GGML_CUDA_FA_TRACE=1` prints one line per distinct signature.
+static void ggml_cuda_fa_trace(const ggml_tensor * dst, const best_fattn_kernel kernel) {
+    static const bool on = []() {
+        const char * e = getenv("GGML_CUDA_FA_TRACE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (!on) {
+        return;
+    }
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    char buf[320];
+    snprintf(buf, sizeof(buf),
+        "GGML_FA_DISPATCH kernel=%d q=%d,%d,%d k=%d,%d,%d kt=%d vt=%d mask=%d kv_rows=%d cc=%d",
+        (int) kernel, (int) Q->ne[0], (int) Q->ne[1], (int) Q->ne[2],
+        (int) K->ne[0], (int) K->ne[1], (int) K->ne[2], (int) K->type, (int) V->type,
+        mask ? (int) mask->ne[2] : -1, dst->src[5] ? 1 : 0, cc);
+    static std::string last;
+    if (last == buf) {
+        return;
+    }
+    last = buf;
+    GGML_LOG_INFO("%s\n", buf);
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
-    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+    ggml_cuda_fa_trace(dst, kernel);
+#if defined(GGML_USE_HIP)
+    if (kernel != BEST_FATTN_KERNEL_NONE && ggml_cuda_flash_attn_ext_p906k_try(ctx, dst)) {
+        return;
+    }
+#endif
+    if (kernel != BEST_FATTN_KERNEL_NONE && ggml_cuda_fattn_b4_try(ctx, dst)) {
+        return;
+    }
+    switch (kernel) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
+#ifdef GGML_EXP_FA_LC
+            if (ggml_cuda_flash_attn_ext_vec_lc(ctx, dst)) { // 1..8 tokens: replaces tile + f16 conversion of the whole KV
+                break;
+            }
+#endif
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_VEC:
+#ifdef GGML_EXP_FA_LC
+            if (ggml_cuda_flash_attn_ext_vec_lc(ctx, dst)) {
+                break;
+            }
+#endif
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_MMA_F16:

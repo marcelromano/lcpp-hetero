@@ -131,9 +131,13 @@ public:
 
     llama_memory_context_ptr init_full() override;
 
+    void set_n_kv_reserve_cap(uint32_t n_kv) override;
+
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+    bool get_seq_capacity(llama_seq_id seq_id, llama_memory_seq_capacity & out) const override;
+    bool get_resource_capacity(llama_seq_id seq_id, llama_memory_resource_capacity & out) const override;
 
     void clear(bool data) override;
 
@@ -152,6 +156,7 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
+    void state_layout_describe(std::string & out) const override;
 
     //
     // llama_kv_cache specific API
@@ -272,6 +277,11 @@ public:
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
 private:
+    // The public capacity describes a single attention stream and therefore
+    // refuses SWA caches. A saved sequence is bounded by the physical cells of
+    // the cache that writes it, window or not.
+    bool get_seq_capacity_impl(llama_seq_id seq_id, llama_memory_seq_capacity & out, bool allow_swa) const;
+
     const llama_model & model;
     const llama_hparams & hparams;
 
@@ -302,6 +312,11 @@ private:
     const uint32_t n_swa = 0;
 
     const bool is_indexer = false;
+
+    // t2772: teto (em celulas) do n_kv exposto por init_full() durante a reserva de grafo; 0 = sem
+    // teto (a capacidade do stream). Os planos privados do C1 com KV unificado reservam contra a
+    // capacidade por slot -- sem isso a mascara KQ de 1 sequencia e' dimensionada para n_ctx.
+    uint32_t n_kv_reserve_cap = 0;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;
@@ -394,8 +409,10 @@ public:
     llama_kv_cache_context(llama_memory_status status);
 
     // used to create a full-cache context
+    // t2772: n_kv_cap > 0 limita o n_kv do contexto de reserva (a mascara KQ) a n_kv_cap celulas
     llama_kv_cache_context(
-            llama_kv_cache * kv);
+            llama_kv_cache * kv,
+            uint32_t n_kv_cap = 0);
 
     // used to create an update context
     llama_kv_cache_context(

@@ -54,9 +54,12 @@ public:
 
     llama_memory_context_ptr init_full() override;
 
+    void set_n_kv_reserve_cap(uint32_t n_kv) override;
+
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+    bool get_resource_capacity(llama_seq_id seq_id, llama_memory_resource_capacity & out) const override;
 
     void clear(bool data) override;
 
@@ -75,6 +78,7 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
+    void state_layout_describe(std::string & out) const override;
 
     //
     // llama_memory_hybrid_iswa specific API
