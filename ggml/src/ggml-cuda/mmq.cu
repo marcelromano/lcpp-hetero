@@ -140,11 +140,11 @@ ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec
 // Tile width in ne11 (dense) / ne12 (MoE) direction with the fewest tiles that fits into shared memory, 0 if there is none.
 static int ggml_cuda_mmq_get_J_best(
         const ggml_type type, const int64_t ncols, const bool fallback, const int cc, const size_t smpbo, const ggml_prec prec_src1,
-        int * nthreads_best = nullptr) {
+        int * nthreads_best = nullptr, const int J_hi = 128) {
     int J_best        = 0;
     int ntiles_J_best = INT_MAX;
 
-    for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+    for (int J = 8; J <= J_hi && ntiles_J_best > 1; J += 8) {
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
         if (config.type == GGML_TYPE_COUNT) {
             continue;
@@ -167,9 +167,10 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
-void ggml_cuda_mul_mat_q(
+static void ggml_cuda_mul_mat_q_impl(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion) {
+        const ggml_cuda_mm_fusion_args_host * fusion, ggml_cuda_pool_alloc<char> * shared_q8) {
+    GGML_ASSERT(!shared_q8 || (!ids && !fusion));
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -261,7 +262,50 @@ void ggml_cuda_mul_mat_q(
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
         }
 
-        J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+        int J_hi = 128;
+#if defined(GGML_USE_HIP)
+        // t2692 (produção t2011): MMQ_MOE_J limita só o J de MoE da gfx906, mantendo o dispatch novo
+        static const int moe_j = []() {
+            const char * e = std::getenv("GGML_MMQ_MOE_J");
+            return e ? std::atoi(e) : 16;
+        }();
+        if (ids && cc == GGML_CUDA_CC_VEGA20 && moe_j > 0 && moe_j <= 64) {
+            const int64_t avg = (ne12*ids->ne[0])/ne02;
+            const int64_t target = (avg*moe_j)/8;
+            J_hi = int(std::max<int64_t>(8, std::min<int64_t>(64, ((target+7)/8)*8)));
+        }
+#endif
+#if defined(GGML_USE_HIP)
+        // t2692 (produção t2349/t2362): guard GGML_HIP_MMQ_P906, J=48/256 threads para MUL_MAT_ID MoE
+        // da gfx906. Apenas o seletor é opt-in; a tabela J=48 é compartilhada com os demais chamadores
+        // que já escolheriam esse tile (inclusive o denso).
+        static const int mmq_p906 = []() {
+            const char * e = std::getenv("GGML_HIP_MMQ_P906");
+            return e ? std::atoi(e) : 0;
+        }();
+        // prova de despacho (F1d): só loga se a env foi declarada, inclusive com 0, para comparar os braços
+        static const bool mmq_p906_log = std::getenv("GGML_HIP_MMQ_P906") != nullptr;
+        // Faixa [24, 48]: acima de 48 o J de produção (64/128) já cobre a coluna com menos tiles e
+        // forçar 48 criaria um tile extra (2 slots prefill, ncols_opt=64)
+        if (mmq_p906 && ids && cc == GGML_CUDA_CC_VEGA20 && ncols_opt >= 24 && ncols_opt <= 48 &&
+                (src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ3_S ||
+                 src0->type == GGML_TYPE_IQ4_XS)) {
+            J_hi = 48;
+            ncols_opt = 48;
+        }
+#endif
+        J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best, J_hi);
+#if defined(GGML_USE_HIP)
+        if (mmq_p906_log && ids && cc == GGML_CUDA_CC_VEGA20) {
+            static bool logged[GGML_TYPE_COUNT] = {};
+            const int ty = (int) src0->type;
+            if (ty > 0 && ty < GGML_TYPE_COUNT && !logged[ty]) {
+                logged[ty] = true;
+                fprintf(stderr, "[mmq-p906] op=MUL_MAT_ID type=%s J=%d nthreads=%d ncols_opt=%lld on=%d\n",
+                        ggml_type_name(src0->type), J_best, nthreads_best, (long long) ncols_opt, mmq_p906);
+            }
+        }
+#endif
     }
     GGML_ASSERT(J_best > 0);
 
@@ -275,13 +319,19 @@ void ggml_cuda_mul_mat_q(
         const int ntj = (ne1 + J_best - 1) / J_best;
 
         const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
-        ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
+        ggml_cuda_pool_alloc<char> local_q8(ctx.pool());
+        auto & src1_q8_1 = shared_q8 ? *shared_q8 : local_q8;
+        const bool reuse = src1_q8_1.get() != nullptr;
+        if (!reuse) {
+            src1_q8_1.alloc(nbytes_src1_q8_1);
+        }
+        GGML_ASSERT(src1_q8_1.actual_size >= nbytes_src1_q8_1);
         ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
         if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
             src1_scale.alloc(ne13*ne12*ne11 + J_best-1); // Needs to be padded for unconditional memory access.
         }
 
-        {
+        if (!reuse) {
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
             const int64_t s13 = src1->nb[3] / ts_src1;
@@ -395,6 +445,18 @@ void ggml_cuda_mul_mat_q(
         ntj, J_best, fusion_device};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+}
+
+void ggml_cuda_mul_mat_q(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
+    ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, fusion, nullptr);
+}
+
+void ggml_cuda_mul_mat_q_share_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b) {
+    ggml_cuda_pool_alloc<char> shared(ctx.pool());
+    ggml_cuda_mul_mat_q_impl(ctx, a->src[0], a->src[1], nullptr, a, nullptr, &shared);
+    ggml_cuda_mul_mat_q_impl(ctx, b->src[0], b->src[1], nullptr, b, nullptr, &shared);
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {

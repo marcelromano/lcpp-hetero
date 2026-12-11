@@ -2,6 +2,7 @@
 
 #include "json-schema-to-grammar.h"
 
+#include <charconv>
 #include <unordered_set>
 
 namespace server_schema {
@@ -197,13 +198,23 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     // Speculative decoding params
     //
 
-    // TODO: to keep things simple, we disable speculative parameter adjustments for now
-#if 0
-    // TODO: for now, be able to adjust only the draft-model based speculative parameters
-    add((new field_num("speculative.n_max", params.speculative.draft.n_max))
-        ->set_hard_limits(0, INT32_MAX)
-        ->set_desc("Maximum number of tokens to draft during speculative decoding"));
+    // F-095: the client may only lower the draft depth, never replace engine policy.
+    add((new field_json("speculative.n_max"))
+        ->set_desc("Per-request cap on draft tokens (0 = engine policy)")
+        ->set_handler([](field_eval_context & ctx, const json & data) {
+            const auto & value = data.at("speculative.n_max");
+            const auto text = value.dump();
+            int32_t cap = 0;
+            const auto end = text.data() + text.size();
+            const auto parsed = std::from_chars(text.data(), end, cap);
+            if (!value.is_number_integer() || parsed.ec != std::errc{} || parsed.ptr != end || cap < 0) {
+                throw std::invalid_argument("expected an integer in [0, 2147483647]");
+            }
+            ctx.params.spec_request_n_max = cap;
+        }));
 
+    // The rest of speculative configuration is engine-owned.
+#if 0
     add((new field_num("speculative.n_min", params.speculative.draft.n_min))
         ->set_hard_limits(0, INT32_MAX)
         ->set_desc("Minimum number of draft tokens to use for speculative decoding");
@@ -281,9 +292,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
                         // an empty schema means any object
                         schema["type"] = "object";
                     }
-                    SRV_DBG("JSON schema: %s\n", schema.dump(2).c_str());
+                    SRV_DBG("JSON schema: %s\n", common_log_redact_content(schema.dump(2)).c_str());
                     std::string grammar_str      = json_schema_to_grammar(schema);
-                    SRV_DBG("Converted grammar: %s\n", grammar_str.c_str());
+                    SRV_DBG("Converted grammar: %s\n", common_log_redact_content(grammar_str).c_str());
                     params.sampling.grammar      = {COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT, std::move(grammar_str)};
                 } catch (const std::exception & e) {
                     throw std::runtime_error(std::string("\"json_schema\": ") + e.what());
@@ -299,7 +310,7 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
                         // explicit grammar from the user (API field "grammar")
                         params.sampling.grammar = {COMMON_GRAMMAR_TYPE_USER, std::move(grammar_str)};
                     }
-                    SRV_DBG("Grammar (%s): %s\n", grammar_type.c_str(), common_grammar_value(params.sampling.grammar).c_str());
+                    SRV_DBG("Grammar (%s): %s\n", grammar_type.c_str(), common_log_redact_content(common_grammar_value(params.sampling.grammar)).c_str());
                 }
             }
         }));
@@ -522,7 +533,7 @@ task_params eval_llama_cmpl_schema(
     {
         auto budget = params.sampling.reasoning_budget_tokens;
         SRV_DBG("reasoning budget: tokens=%d, generation_prompt='%s', start=%zu toks, end=%zu seqs, forced=%zu toks\n",
-                budget, params.sampling.generation_prompt.c_str(),
+                budget, common_log_redact_content(params.sampling.generation_prompt).c_str(),
                 params.sampling.reasoning_budget_start.size(),
                 params.sampling.reasoning_budget_end.size(),
                 params.sampling.reasoning_budget_forced.size());

@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-memory-hybrid.h"
 
 //
 // llama_memory_hybrid_iswa
@@ -192,6 +193,28 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_iswa::memory_br
         mb[buft_size.first] += buft_size.second;
     }
     return mb;
+}
+
+// The saved sequence covers both components, so the bound is composed exactly
+// like the non-iSWA hybrid: attention (both caches) plus recurrent rows.
+bool llama_memory_hybrid_iswa::get_resource_capacity(llama_seq_id seq_id, llama_memory_resource_capacity & out) const {
+    out = {};
+    llama_memory_resource_capacity attention = {};
+    llama_memory_resource_capacity recurrent = {};
+    if (!mem_attn->get_resource_capacity(seq_id, attention) ||
+            !mem_recr->get_resource_capacity(seq_id, recurrent)) {
+        return false;
+    }
+    return llama_memory_compose_resource_capacity(attention, recurrent, out);
+}
+
+// F-055/t2405: mesma ordem de state_write -- atencao (ISWA) e depois recorrente.
+void llama_memory_hybrid_iswa::state_layout_describe(std::string & out) const {
+    out += "hybrid-iswa{";
+    mem_attn->state_layout_describe(out);
+    out += ";";
+    mem_recr->state_layout_describe(out);
+    out += "}";
 }
 
 void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {

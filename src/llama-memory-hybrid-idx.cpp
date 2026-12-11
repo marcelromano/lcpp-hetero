@@ -251,6 +251,24 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     return mb;
 }
 
+// F-055/t2405: hybrid e depois a secao sufixa do indexer (so quando existe).
+void llama_memory_hybrid_idx::state_layout_describe(std::string & out) const {
+    state_layout_describe(out, false);
+}
+
+void llama_memory_hybrid_idx::state_layout_describe(std::string & out, bool portable_seq) const {
+    out += "hybrid-idx{hybrid{";
+    get_mem_attn()->state_layout_describe(out, portable_seq);
+    out += ";";
+    get_mem_recr()->state_layout_describe(out, portable_seq);
+    out += "}";
+    if (mem_idx) {
+        out += ";";
+        mem_idx->state_layout_describe(out, portable_seq);
+    }
+    out += "}";
+}
+
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     llama_memory_hybrid::state_write(io, seq_id, flags);
 

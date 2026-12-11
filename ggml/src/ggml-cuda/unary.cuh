@@ -65,6 +65,12 @@ void ggml_cuda_op_expm1(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// t2692 fuse2: sigmoid(g)*x broadcast and ADD+SOFTPLUS+MUL in one kernel (production 35B)
+#ifdef GGML_EXP_FUSE2
+void ggml_cuda_op_sigmoid_mul_bcast(ggml_backend_cuda_context & ctx, ggml_tensor * sigmoid_node, ggml_tensor * mul_node);
+void ggml_cuda_op_add_softplus_mul(ggml_backend_cuda_context & ctx, ggml_tensor * add_node, ggml_tensor * softplus_node, ggml_tensor * mul_node);
+#endif // GGML_EXP_FUSE2
+
 void ggml_cuda_op_elu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_floor(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

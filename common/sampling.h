@@ -55,6 +55,14 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 // get the underlying llama_sampler_chain
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 
+// t2079: prefixo [?logit-bias, top-k] sem estado para amostragem no device (LLAMA_SPEC_DEVICE_TOPK).
+// Devolve nullptr quando o env esta desligado ou a cadeia tem transformacao que exige o vocabulario todo.
+struct llama_sampler * common_sampler_get_device_topk(struct common_sampler * gsmpl, int n_vocab);
+
+// t2079: prefixo [?logit-bias, top-k] sem estado para amostragem no device (LLAMA_SPEC_DEVICE_TOPK).
+// Devolve nullptr quando o env esta desligado ou a cadeia tem transformacao que exige o vocabulario todo.
+struct llama_sampler * common_sampler_get_device_topk(struct common_sampler * gsmpl, int n_vocab);
+
 // extended sampling implementation:
 //
 // - set logits
@@ -95,6 +103,24 @@ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
 bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
+
+// t2429/F-112: contadores do prefiltro top-k do host (t2049/t2427), para o /metrics do
+// llama-server. Agregados do PROCESSO (atomics, sem lock): cada slot tem o seu sampler e todos
+// somam no mesmo lugar — o numero responde "o caminho rapido esta sendo usado nesta engine?".
+struct common_host_topk_stats {
+    uint64_t calls;         // amostragens que passaram pelo caminho rapido (tentativas)
+    uint64_t fast;          // preenchidas pelo prefiltro (resultado provado identico)
+    uint64_t nan;           // recusa: logits com NaN
+    uint64_t no_threshold;  // recusa: k-esimo logit = -inf
+    uint64_t tie_edge;      // recusa: empate na borda do top-k (> k candidatos)
+    uint64_t tie_in;        // recusa: empate dentro do top-k (ordem do partial_sort nao unica)
+    uint64_t verify_ok;     // LLAMA_HOST_TOPK_VERIFY: conferencias iguais ao caminho original
+    uint64_t verify_bad;    // LLAMA_HOST_TOPK_VERIFY: divergencias (nunca deve acontecer)
+    int32_t  k;             // ultimo k do plano (-1 = ultimo plano nao aplicavel)
+};
+
+// Snapshot dos contadores globais do prefiltro top-k. NAO zera nada (Prometheus faz rate).
+struct common_host_topk_stats common_host_topk_stats_get(void);
 
 // helpers
 

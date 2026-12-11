@@ -40,6 +40,32 @@
 
 #include "ggml-common.h"
 
+// t2817: fazer a espera de GPU DORMIR em vez de girar. Kill switch por env; sem a env, nada muda.
+//   GGML_CUDA_SCHED_BLOCKING=1 -> esperas bloqueantes:
+//     * HIP: `hipSetDeviceFlags(hipDeviceScheduleBlockingSync)` no device (o `hipStreamSynchronize`
+//       passa a esperar bloqueando) e eventos com `hipEventBlockingSync` (o `hipEventSynchronize`
+//       deixa de girar) — doc do ROCm 7.2.4, hip_runtime_api.h (`hipStreamSynchronize`, `hipEventCreateWithFlags`);
+//     * CUDA: `cudaDeviceScheduleBlockingSync` + `cudaEventBlockingSync`.
+//   O caminho C1 do par espera por EVENTO (`ggml_backend_event_synchronize`), as demais rotas por
+//   `hipStreamSynchronize` (`ggml_backend_cuda_synchronize`): as duas ficam cobertas.
+static inline int ggml_cuda_sched_blocking() {
+    static const int mode = []() {
+        const char * env = getenv("GGML_CUDA_SCHED_BLOCKING");
+        return env != nullptr ? std::atoi(env) : 0;
+    }();
+    return mode;
+}
+
+// flags de criacao de evento: acrescenta `cudaEventBlockingSync` com a env ligada (senao, identico)
+static inline unsigned int ggml_cuda_event_flags(unsigned int flags) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
+    return ggml_cuda_sched_blocking() != 0 ? (flags | (unsigned int) cudaEventBlockingSync) : flags;
+#else
+    (void) ggml_cuda_sched_blocking();
+    return flags;
+#endif
+}
+
 #define STRINGIZE_IMPL(...) #__VA_ARGS__
 #define STRINGIZE(...) STRINGIZE_IMPL(__VA_ARGS__)
 
@@ -1444,6 +1470,26 @@ struct ggml_backend_cuda_context {
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
+#ifdef GGML_EXP_COLA
+    // t2692: q8_1 blocks produced by the glued norm/activation kernels (cola-q8.cu) and the tensor
+    // they belong to, so the following mul_mat_vec_q skips its own quantize kernel (production cola_q8_*)
+    void *              cola_q8_buf  = nullptr;
+    const ggml_tensor * cola_q8_src1 = nullptr;
+    int64_t             cola_q8_ne0  = 0;
+    int64_t             cola_q8_ne1  = 0;
+    // t2692: staging buffer of the fused conv-state kernel when the output aliases an input (ikcs-cf.cu)
+    void *              ikcs_scratch  = nullptr;
+    size_t              ikcs_capacity = 0;
+    // t2788: nos do conv-state (CONT/SSM_CONV/SILU) que o kernel ancorado na identidade do estado
+    // (IKS3, glue-extra.cu) JA' executou no lugar do CPY, mas que aparecem LONGE dele no grafo. O laco
+    // de dispatch so' pula nos contiguos, entao estes ficam aqui e cada um e' pulado quando chega a
+    // sua vez. A lista e' por grafo e expira por contagem de nos (nunca cruza grafos).
+    const void *        iks3_graph    = nullptr;
+    const ggml_tensor * iks3_skip[3]  = { nullptr, nullptr, nullptr };
+    int                 iks3_n        = 0;
+    int                 iks3_ttl      = 0;
+#endif
+
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
@@ -1453,6 +1499,12 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+
+    // Whole-token outer graph ownership refcount, pool invalidation epoch and failure injection hook
+    // (t2090/t2027: provedor dos procs do backend meta; llama-context consome via proc_address).
+    uint32_t outer_graph_depth      = 0;
+    uint64_t graph_epoch            = 0;
+    bool     test_fail_next_capture = false;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context

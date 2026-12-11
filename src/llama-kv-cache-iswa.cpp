@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <limits>
 
 //
 // llama_kv_cache_iswa
@@ -252,6 +253,47 @@ bool llama_kv_cache_iswa::get_can_shift() const {
     return kv_base->get_can_shift() &&
            kv_swa->get_can_shift() &&
            kv_base->get_size() == kv_swa->get_size();
+}
+
+// One saved sequence writes both caches: the non-SWA cells in the base cache
+// and the window cells in the SWA cache, each with its own per-stream header.
+bool llama_kv_cache_iswa::get_resource_capacity(llama_seq_id seq_id, llama_memory_resource_capacity & out) const {
+    out = {};
+    llama_memory_resource_capacity base = {};
+    llama_memory_resource_capacity swa  = {};
+    if (!kv_base->get_resource_capacity(seq_id, base) || !kv_swa->get_resource_capacity(seq_id, swa)) {
+        return false;
+    }
+    if (!base.attention_known || base.recurrent_known || !swa.attention_known || swa.recurrent_known ||
+            base.attention_stream_count != swa.attention_stream_count) {
+        return false;
+    }
+    auto sum = [](uint32_t a, uint32_t b, uint32_t & dst) {
+        if (b > std::numeric_limits<uint32_t>::max() - a) {
+            return false;
+        }
+        dst = a + b;
+        return true;
+    };
+    out = base;
+    if (!sum(base.attention_capacity_cells, swa.attention_capacity_cells, out.attention_capacity_cells) ||
+            !sum(base.attention_used_cells,     swa.attention_used_cells,     out.attention_used_cells)     ||
+            !sum(base.attention_seq_cells,      swa.attention_seq_cells,      out.attention_seq_cells)      ||
+            !sum(base.attention_seq_exclusive_cells, swa.attention_seq_exclusive_cells,
+                    out.attention_seq_exclusive_cells)) {
+        out = {};
+        return false;
+    }
+    return true;
+}
+
+// F-055/t2405: mesma ordem de state_write -- base e depois a janela SWA.
+void llama_kv_cache_iswa::state_layout_describe(std::string & out) const {
+    out += "kv-iswa{base:";
+    kv_base->state_layout_describe(out);
+    out += ";swa:";
+    kv_swa->state_layout_describe(out);
+    out += "}";
 }
 
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {

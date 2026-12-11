@@ -1,4 +1,5 @@
 #include "models.h"
+#include "ggml-glue.h"
 #include "llama-memory-recurrent.h"
 
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
@@ -169,10 +170,14 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
     auto * inp = build_inp_mem_hybrid();
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    const bool pp_head = cparams.c0_pp_cut && !cparams.c0_pp_tail;
+    ggml_tensor * inp_out_ids = pp_head ? nullptr : build_inp_out_ids();
+
+    const int first = cparams.c0_pp_tail ? cparams.c0_pp_cut : 0;
+    const int end = pp_head ? cparams.c0_pp_cut : n_layer;
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = first; il < end; ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
@@ -222,6 +227,12 @@ llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
         inpL = cur;
     }
     cur = inpL;
+    if (pp_head) {
+        // Full-width residual stream, before final norm, with every token kept.
+        cb(cur, "c0_pp_boundary", -1);
+        res->t_embd = cur;
+        return;
+    }
 
     // post-norm hidden state feeds both the LM head and the MTP seed below
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
@@ -384,6 +395,16 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
 
     gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
 
+    // Keep the two projection chains adjacent when opting into COLA gates.
+    // Expand before QKV so cur is still live after the two outputs are made.
+    static const bool cola_gates = ggml_glue_env_flag("GGML_CUDA_GLUE_COLA") ||
+        ggml_glue_legacy_cola_bit(GGML_GLUE_LEGACY_COLA_GATES);
+    if (cola_gates && n_tokens <= 8 && model.layers[il].ssm_alpha && model.layers[il].ssm_beta &&
+        model.layers[il].ssm_alpha->type == GGML_TYPE_BF16 && model.layers[il].ssm_beta->type == GGML_TYPE_BF16) {
+        ggml_build_forward_expand(gf, gate);
+        ggml_build_forward_expand(gf, beta);
+    }
+
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
 
@@ -393,15 +414,30 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
 
     ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
 
-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
-    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
-    cb(state, "state_predelta", il);
+    static const bool ikcs = ggml_glue_env_flag("GGML_CUDA_GLUE_IKCS") ||
+        ggml_glue_legacy_cola_bit(GGML_GLUE_LEGACY_COLA_CONV);
+    const bool short_replay = ikcs && cparams.rs_replay && conv_kernel_size == 4 && n_seq_tokens <= 8;
+
+    ggml_tensor * state = nullptr;
+    const auto gather_state = [&] {
+        state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+        state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+        cb(state, "state_predelta", il);
+    };
+    if (!short_replay) {
+        gather_state();
+    }
 
     ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
     cb(conv_output_proper, "conv_output_raw", il);
 
     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
     cb(conv_output_silu, "conv_output_silu", il);
+
+    if (short_replay) {
+        ggml_build_forward_expand(gf, conv_output_silu);
+        gather_state();
+    }
 
     ggml_tensor * conv_qkv_mix = conv_output_silu;
 
@@ -435,8 +471,10 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
 
     const float eps_norm = hparams.f_norm_rms_eps;
 
-    q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
-    k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
+    // Match the sealed 35B normalization: max(sqrt(sum(x*x)), eps),
+    // not the upstream RMS-plus-scale composition with additive epsilon.
+    q_conv = ggml_l2_norm(ctx0, q_conv, eps_norm);
+    k_conv = ggml_l2_norm(ctx0, k_conv, eps_norm);
 
     //q_conv = ggml_cont_4d(ctx0, q_conv, head_k_dim, num_k_heads, n_seq_tokens, n_seqs);
     //k_conv = ggml_cont_4d(ctx0, k_conv, head_k_dim, num_k_heads, n_seq_tokens, n_seqs);

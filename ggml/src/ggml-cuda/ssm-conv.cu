@@ -2,6 +2,58 @@
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 
+// The replay CONCAT is [channel, time, sequence]. Read that layout directly
+// and persist the exact CPY view: pending => all columns, commit => last 3.
+static __global__ void ssm_conv_state_fused_f32(const float * cols, const float * weights,
+                                               float * state, float * out, int nc, int nt,
+                                               int nwrite, int64_t seq_stride) {
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    const int s = blockIdx.y;
+    if (c >= nc) {
+        return;
+    }
+    const float * x = cols + (int64_t(s)*(nt + 3))*nc + c;
+    const float * w = weights + 4*c;
+    float * y = out + int64_t(s)*nt*nc + c;
+    float * d = state + int64_t(s)*seq_stride + c;
+    for (int t = 0; t < nt; ++t) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            sum += x[(t + k)*nc]*w[k];
+        }
+        y[t*nc] = ggml_cuda_op_silu_single(sum);
+    }
+    if (state == nullptr) {
+        return;   // t2788: conv+silu sem o store (o CPY do estado ja' rodou no grafo)
+    }
+    for (int t = 0; t < nwrite; ++t) {
+        d[t*nc] = x[(t + nt + 3 - nwrite)*nc];
+    }
+}
+
+// t2788: so' a convolucao + silu sobre o `cols` do rs_replay (sem o store do estado, que o CPY do
+// grafo ja' fez): e' o que o matcher ancorado no CONT consegue fundir de forma contigua.
+void ggml_cuda_op_ikcs_conv(ggml_backend_cuda_context & ctx, const ggml_tensor * cols,
+                            const ggml_tensor * w, ggml_tensor * silu) {
+    constexpr int threads = 64;
+    const int nc = cols->ne[0], nt = silu->ne[1];
+    const dim3 grid((nc + threads - 1)/threads, cols->ne[2]);
+    ssm_conv_state_fused_f32<<<grid, threads, 0, ctx.stream()>>>(
+        (const float *) cols->data, (const float *) w->data, nullptr, (float *) silu->data,
+        nc, nt, 0, 0);
+}
+
+void ggml_cuda_op_ikcs_replay(ggml_backend_cuda_context & ctx, const ggml_tensor * cols,
+                             const ggml_tensor * w, ggml_tensor * cpy, ggml_tensor * silu) {
+    constexpr int threads = 64;
+    const int nc = cols->ne[0], nt = silu->ne[1];
+    const dim3 grid((nc + threads - 1)/threads, cols->ne[2]);
+    ssm_conv_state_fused_f32<<<grid, threads, 0, ctx.stream()>>>(
+        (const float *) cols->data, (const float *) w->data, (float *) cpy->data, (float *) silu->data,
+        nc, nt, int(cpy->ne[1]), cpy->nb[2]/sizeof(float));
+}
+
 template <bool apply_silu, size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_ptr,
                                     const float * bias_ptr,
