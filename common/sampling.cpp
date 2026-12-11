@@ -298,7 +298,7 @@ struct common_sampler * common_sampler_init(
                 // Some tokenizers will add a space before the first special token, need to exclude
                 continue;
             }
-            LOG_DBG("%s: prefill token: %d = %s\n", __func__, tokens[i], piece.c_str());
+            LOG_DBG("%s: prefill token: %d = %s\n", __func__, tokens[i], common_log_redact_content(piece).c_str());
             prefill_tokens.push_back(tokens[i]);
         }
     }
@@ -314,7 +314,7 @@ struct common_sampler * common_sampler_init(
             }
         } catch (std::exception &e) {
             LOG_ERR("%s: error initializing grammar sampler for grammar:\n%s\n\nGeneration prompt:\n'%s'\n", __func__,
-                common_grammar_value(params.grammar).c_str(), params.generation_prompt.c_str());
+                common_log_redact_content(common_grammar_value(params.grammar)).c_str(), common_log_redact_content(params.generation_prompt).c_str());
             throw e;
         }
     }

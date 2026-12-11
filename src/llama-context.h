@@ -76,6 +76,14 @@ struct llama_context {
 
     llama_memory_t get_memory() const;
 
+    // F-055/t2405: identidade do layout do estado sequencial (ver llama-state-layout.h).
+    // Calculada no primeiro uso e estavel pela vida do contexto.
+    const std::string & state_seq_layout_descriptor() const;
+    uint64_t state_seq_layout_hash() const;
+    const std::string & state_seq_layout_id() const;
+    uint32_t state_seq_file_version() const;
+    const char * state_seq_restore_error = "";
+
     // return true if the memory was updated
     bool memory_update(bool optimize);
 
@@ -191,6 +199,11 @@ struct llama_context {
             const char * filepath,
      const llama_token * tokens,
                 size_t   n_token_count);
+
+    uint64_t state_restore_tensor_capacity() const;
+    uint64_t state_restore_file_capacity(llama_seq_id seq) const;
+    size_t state_seq_load_file_bounded(llama_seq_id seq, const char * path, llama_token * tokens,
+            size_t capacity, size_t * count, llama_state_seq_limits * limits);
 
     size_t state_seq_load_file(
           llama_seq_id   seq_id,
@@ -331,6 +344,15 @@ private:
     size_t state_write_data(llama_io_write_i & io);
     size_t state_read_data (llama_io_read_i  & io);
 
+    // F-055/t2405: hash do layout gravado no cabecalho de todo blob de estado sequencial
+    uint32_t state_seq_layout_hash_hi() const;
+    uint32_t state_seq_layout_hash_lo() const;
+
+    mutable std::string state_seq_layout_desc_cache;
+    mutable std::string state_seq_layout_id_cache;
+    mutable uint64_t    state_seq_layout_hash_cache = 0;
+    mutable bool        state_seq_layout_cache_ready = false;
+
     size_t state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
     size_t state_seq_read_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
 
@@ -341,6 +363,7 @@ private:
     const llama_model & model;
 
     llama_cparams cparams;
+    uint32_t state_seq_version = LLAMA_STATE_SEQ_VERSION;
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;

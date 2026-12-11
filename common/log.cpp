@@ -1,3 +1,4 @@
+#include "../src/log-redact.h"
 #include "common.h"
 #include "log.h"
 #include "json.h"
@@ -13,6 +14,9 @@
 #include <thread>
 #include <vector>
 #include <algorithm>
+#include <cctype>
+#include <cinttypes>
+#include <cstdint>
 
 int common_log_verbosity_thold = LOG_DEFAULT_LLAMA;
 
@@ -63,6 +67,11 @@ static const char* g_col[] = {
     "",
     "",
 };
+
+// t2416/F-084: pior caso do prefixo opcional da linha (`[M.ss.mmm.us] ` + nivel + espaco) que
+// `common_log_entry::print` escreve antes da mensagem; reservado dentro do teto para que a linha
+// do JOURNAL (nao so a mensagem) obedeça ao limite.
+static const size_t COMMON_LOG_PREFIX_RESERVE = 32;
 
 static const char * level_str(enum ggml_log_level level) {
     switch (level) {
@@ -280,6 +289,22 @@ public:
             }
 #endif
             va_end(args_copy);
+        }
+
+        // t2416/F-084: hard cap on the line size, for every level and every entry (the cap is
+        // applied AFTER the format so a long payload cannot reach the journal as one 100 KiB
+        // line). `common_log_truncate_line` keeps the marker inside the budget and never splits
+        // a UTF-8 sequence.
+        {
+            const size_t cap = common_log_max_line_bytes();
+            const size_t len = std::strlen(entry.msg.data());
+            if (cap > 0 && len > cap) {
+                // the printed line also carries the optional prefix (timestamp + level); reserve
+                // its worst case so the JOURNAL line, not just the message, stays under the cap
+                const size_t budget = cap > COMMON_LOG_PREFIX_RESERVE ? cap - COMMON_LOG_PREFIX_RESERVE : cap;
+                const size_t cut = common_log_truncate_line(entry.msg.data(), len, budget);
+                entry.msg[cut] = '\0';
+            }
         }
 
         entry.is_end    = false;
@@ -563,4 +588,76 @@ void common_log_default_callback(enum ggml_log_level level, const char * text, v
     if (verbosity <= common_log_verbosity_thold) {
         common_log_add(common_log_main(), level, "%s", text);
     }
+}
+
+bool common_log_no_content(void) {
+    return llama_log_content::no_content();
+}
+
+std::string common_log_redact_content(const std::string & content) {
+    return llama_log_content::redact(content);
+}
+
+size_t common_log_max_line_bytes(void) {
+    static const size_t cap = []() {
+        const char * v = std::getenv("LLAMA_LOG_MAX_LINE_BYTES");
+        if (v == nullptr || *v == '\0') {
+            return (size_t) COMMON_LOG_MAX_LINE_BYTES;
+        }
+        char * end = nullptr;
+        const unsigned long long n = std::strtoull(v, &end, 10);
+        if (end == v) {
+            return (size_t) COMMON_LOG_MAX_LINE_BYTES; // valor invalido: fica o default
+        }
+        return (size_t) n;                             // 0 = sem teto (diagnostico)
+    }();
+    return cap;
+}
+
+size_t common_log_truncate_line(char * buf, size_t len, size_t cap) {
+    if (cap == 0 || len <= cap) {
+        return len;
+    }
+    if (cap <= 32) {
+        // teto degenerado (menor que a marca): corte duro, sem marca, mas ainda <= cap
+        buf[cap] = '\0';
+        return cap;
+    }
+    // as quebras de linha finais SAO preservadas: sem isso a mensagem truncada grudaria na
+    // entrada seguinte e a linha do journal passaria do teto (medido: 8197 B com teto de 8192)
+    size_t nl = 0;
+    while (nl < len && buf[len - 1 - nl] == '\n') {
+        nl++;
+    }
+    nl = std::min(nl, cap);
+    const std::string tail(buf + len - nl, nl);
+    const size_t budget = cap > nl ? cap - nl : 0;
+    if (budget <= 32) {
+        buf[cap - nl] = '\0';
+        std::memcpy(buf + cap - nl, tail.data(), nl);
+        buf[cap] = '\0';
+        return cap;
+    }
+    char   marker[64];
+    size_t keep       = budget;
+    size_t marker_len = 0;
+    // o tamanho da marca depende do numero de bytes descartados: itera ate caber no teto
+    for (int i = 0; i < 8; i++) {
+        marker_len = (size_t) std::snprintf(marker, sizeof(marker),
+                                            "\xE2\x80\xA6<truncated %zu bytes>", len - keep);
+        if (keep + marker_len <= budget) {
+            break;
+        }
+        keep = budget > marker_len ? budget - marker_len : 0;
+    }
+    // nao parte uma sequencia UTF-8: recua enquanto o byte na posicao de corte for continuacao
+    while (keep > 0 && ((unsigned char) buf[keep] & 0xC0) == 0x80) {
+        keep--;
+    }
+    std::memcpy(buf + keep, marker, marker_len);
+    if (nl > 0) {
+        std::memcpy(buf + keep + marker_len, tail.data(), nl);
+    }
+    buf[keep + marker_len + nl] = '\0';
+    return keep + marker_len + nl;
 }

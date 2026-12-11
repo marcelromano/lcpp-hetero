@@ -32,6 +32,7 @@ struct server_context_meta {
     json json_ui_settings;
     int slot_n_ctx;
     enum llama_pooling_type pooling_type;
+    json kv_admission;
 
     // chat params
     server_chat_params & chat_params;
@@ -58,6 +59,9 @@ struct server_context_meta {
     uint64_t model_n_params;
     uint64_t model_size;
     std::string model_ftype;
+    uint32_t state_version;
+    std::string state_layout;
+    std::string state_layout_descriptor;
 };
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
@@ -81,6 +85,7 @@ struct server_context {
     // get the underlaying llama_context, can return nullptr if sleeping
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
+
 
     // get a new response reader, used by CLI application
     server_response_reader get_response_reader();
@@ -117,6 +122,9 @@ struct server_routes {
     server_http_context::handler_t get_metrics;
     server_http_context::handler_t get_slots;
     server_http_context::handler_t post_slots;
+    server_http_context::handler_t get_slot_operations;
+    server_http_context::handler_t get_slot_operation;
+    server_http_context::handler_t post_slot_operation_ack;
     server_http_context::handler_t get_props;
     server_http_context::handler_t post_props;
     server_http_context::handler_t post_infill;

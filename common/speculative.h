@@ -96,10 +96,22 @@ void common_speculative_draft(common_speculative * spec);
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
 // (optional) get/set internal state
+size_t common_speculative_state_max_size(const common_speculative * spec);
+bool common_speculative_state_size_valid(const common_speculative * spec, size_t size);
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
 
 // print statistics about the speculative decoding
+bool common_speculative_warmup(
+        common_speculative * spec,
+        llama_context * ctx_tgt,
+        llama_context * ctx_dft,
+        llama_seq_id seq_id,
+        int n_prefill,
+        int n_steps);
+
+void common_speculative_clear_state(common_speculative * spec, llama_seq_id seq_id);
+
 void common_speculative_print_stats(const common_speculative * spec);
 
 struct common_speculative_deleter {

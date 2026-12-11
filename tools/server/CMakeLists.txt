@@ -27,9 +27,15 @@ add_library(${TARGET} STATIC
     server-mcp.h
     server-schema.cpp
     server-schema.h
+    kv_planner.cpp
     server-slot-sched.cpp
     server-slot-sched.h
 )
+
+option(LLAMA_G1_TEST_LATE_WRITE "Compile offline-only G1 late tensor-write test hook" OFF)
+if (LLAMA_G1_TEST_LATE_WRITE)
+    set_source_files_properties(server-context.cpp PROPERTIES COMPILE_DEFINITIONS LLAMA_G1_TEST_LATE_WRITE)
+endif()
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(${TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -60,6 +66,8 @@ set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 target_include_directories(${TARGET} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(${TARGET} PRIVATE ../mtmd ${PROJECT_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC server-context llama-ui cpp-httplib ${CMAKE_THREAD_LIBS_INIT})
+# t2420 (F-078): `server-http.cpp` hashes the received token to label 401 lines.
+target_link_libraries(${TARGET} PRIVATE vendor::hash)
 
 add_dependencies(${TARGET} llama-ui-assets)
 

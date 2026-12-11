@@ -171,6 +171,15 @@ bool llama_kv_cache_dsa::get_can_shift() const {
            kv_mla->get_size() == kv_lid->get_size();
 }
 
+// F-055/t2405: mesma ordem de state_write -- MLA e depois o indexer (LID).
+void llama_kv_cache_dsa::state_layout_describe(std::string & out) const {
+    out += "kv-dsa{mla:";
+    kv_mla->state_layout_describe(out);
+    out += ";lid:";
+    kv_lid->state_layout_describe(out);
+    out += "}";
+}
+
 void llama_kv_cache_dsa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     kv_mla->state_write(io, seq_id, flags);
     kv_lid->state_write(io, seq_id, flags);

@@ -1,7 +1,15 @@
 #include "server-context.h"
+#include "decode-prio.h"
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
+#include <cstdlib>
+
+// CPU integration instrumentation is absent unless explicitly compiled in.
+static const char * kv_admission_cpu_test_env(const char * name) {
+    (void) name;
+    return nullptr;
+}
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-decision.h"
@@ -9,6 +17,10 @@
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-realtime.h"
+#include "server-slot-operation.h"
+#include "kv_planner.hpp"
+#include "kv_resource_view.hpp"
+#include "kv_restore_map.hpp"
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
@@ -21,31 +33,195 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "speculative-adaptive.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
 
 #include <algorithm>
+
+constexpr int HTTP_POLLING_SECONDS = 1;
+#include <charconv>
+#include <array>
+#include <atomic>
+#include <limits>
+#include <optional>
 #include <cstddef>
 #include <cinttypes>
 #include <deque>
 #include <exception>
 #include <memory>
+#include <new>
 #include <filesystem>
 #include <random>
 #include <utility>
 #include <fstream>
+#include <cctype>
+#include <mutex>
+#include <unordered_map>
 
-// fix problem with std::min and std::max
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#ifndef NOMINMAX
-#   define NOMINMAX
-#endif
-#include <windows.h>
-#endif
+// F-053/t2411: content-bearing keys inside the slot snapshot. `prompt`/`generated` came from
+// t2400; the rest are sampling params that carry client or template text (the journal proof
+// caught the client grammar leaking through `params.grammar`).
+static bool slot_snapshot_key_holds_content(const std::string & key) {
+    static const char * keys[] = {
+        "prompt", "generated", "grammar", "generation_prompt",
+        "grammar_triggers", "stop", "dry_sequence_breakers",
+    };
+    for (const char * k : keys) {
+        if (key == k) {
+            return true;
+        }
+    }
+    return false;
+}
 
-constexpr int HTTP_POLLING_SECONDS = 1;
+static void redact_slot_snapshot(json & node);
+
+static void redact_slot_snapshot_value(const std::string & key, json & value) {
+    if (!slot_snapshot_key_holds_content(key)) {
+        redact_slot_snapshot(value);
+        return;
+    }
+    if (value.is_string()) {
+        value = common_log_redact_content(value.get<std::string>());
+    } else if (value.is_array()) {
+        for (auto & v : value) {
+            if (v.is_string()) {
+                v = common_log_redact_content(v.get<std::string>());
+            }
+        }
+    }
+}
+
+static void redact_slot_snapshot(json & node) {
+    if (node.is_object()) {
+        for (auto it = node.begin(); it != node.end(); ++it) {
+            redact_slot_snapshot_value(it.key(), it.value());
+        }
+    } else if (node.is_array()) {
+        for (auto & v : node) {
+            redact_slot_snapshot(v);
+        }
+    }
+}
+
+static int server_spec_nmax_env(const char * name) {
+    const char * e = getenv(name);
+    if (!e || !*e) {
+        return 0;
+    }
+    return std::max(0, atoi(e));
+}
+
+// Sliding-window adaptive draft controller (1..4, per slot).
+struct mtp_adaptive_tracker {
+    static constexpr size_t WINDOW_SIZE = 8;
+    int draft_history[WINDOW_SIZE] = {0};
+    int accept_history[WINDOW_SIZE] = {0};
+    size_t head = 0;
+    size_t count = 0;
+
+    int init_n_max = 2;
+    int current_n_max = 2;
+    bool enabled = false;
+    int up_cap = 0;
+    int up_floor = 1;
+    common_speculative_adaptive up;
+
+    void init(int default_n_max, bool is_enabled, int cap, int floor) {
+        up_cap = cap;
+        up_floor = floor;
+        up.reset(up_cap, up_floor);
+        init_n_max = default_n_max > 0 ? std::min(4, std::max(1, default_n_max)) : 2;
+        current_n_max = init_n_max;
+        enabled = is_enabled;
+        head = 0;
+        count = 0;
+        for (size_t i = 0; i < WINDOW_SIZE; ++i) {
+            draft_history[i] = 0;
+            accept_history[i] = 0;
+        }
+    }
+
+    void reset() {
+        head = 0;
+        count = 0;
+        current_n_max = init_n_max;
+        up.reset(up_cap, up_floor);
+        for (size_t i = 0; i < WINDOW_SIZE; ++i) {
+            draft_history[i] = 0;
+            accept_history[i] = 0;
+        }
+    }
+
+    void update(int n_draft, int n_accepted) {
+        if (n_draft <= 0 || n_accepted < 0 || n_accepted > n_draft) {
+            return;
+        }
+        if (up_cap > 0) {
+            // A constrained verify did not test this depth; do not use it to climb.
+            if (n_draft == up.n_cur) {
+                up.update(n_draft, n_accepted, up_cap, up_floor);
+            }
+            return;
+        }
+        if (!enabled) {
+            return;
+        }
+        draft_history[head] = n_draft;
+        accept_history[head] = n_accepted;
+        head = (head + 1) % WINDOW_SIZE;
+        if (count < WINDOW_SIZE) {
+            count++;
+        }
+
+        int total_draft = 0;
+        int total_accept = 0;
+        for (size_t i = 0; i < count; ++i) {
+            total_draft += draft_history[i];
+            total_accept += accept_history[i];
+        }
+
+        if (total_draft < 2) {
+            return;
+        }
+
+        const double rate = (double) total_accept / (double) total_draft;
+
+        if (current_n_max == 1) {
+            if (rate >= 0.65) {
+                current_n_max = 2;
+            }
+        } else if (current_n_max == 2) {
+            if (rate < 0.58) {
+                current_n_max = 1;
+            } else if (rate >= 0.80) {
+                current_n_max = 3;
+            }
+        } else if (current_n_max == 3) {
+            if (rate < 0.74) {
+                current_n_max = 2;
+            } else if (rate >= 0.88) {
+                current_n_max = 4;
+            }
+        } else if (current_n_max == 4) {
+            if (rate < 0.82) {
+                current_n_max = 3;
+            }
+        }
+    }
+
+    int get_n_max(int max_cap) const {
+        if (up_cap > 0) {
+            return std::min(up.n_cur, max_cap);
+        }
+        if (!enabled) {
+            return max_cap;
+        }
+        return std::min(current_n_max, max_cap);
+    }
+};
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
@@ -336,6 +512,7 @@ struct server_slot {
     std::string  debug_generated_text;
     llama_tokens generated_tokens;
     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
+    llama_tokens stream_tokens_pending; // waiting for a complete UTF-8 character
 
     std::vector<completion_token_output> generated_token_probs;
 
@@ -402,6 +579,56 @@ struct server_slot {
         prompt.clear();
     }
 
+    void clear_after_restore_failure() {
+        prompt_clear(); // also drops every old target/draft checkpoint
+        if (ctx_dft && !llama_memory_seq_rm(llama_get_memory(ctx_dft), id, -1, -1)) {
+            SLT_WRN(*this, "failed to clear draft sequence %d after restore failure\n", id);
+        }
+        common_speculative_clear_state(spec, id);
+        spec_draft.clear();
+        spec_prompt.clear();
+        spec_i_batch.clear();
+        spec_ckpt.clear();
+        spec_is_replay = false;
+        json_schema = json::object();
+        smpl.reset();
+        n_keep = 0;
+        stats = {};
+        n_gen_last = 0;
+        i_batch = -1;
+        last_nl_pos = 0;
+        generated = {};
+        debug_generated_text.clear();
+        generated_tokens.clear();
+        generated_token_probs.clear();
+        inp_embd.clear();
+        n_sent_text = 0;
+        sampled = LLAMA_TOKEN_NULL;
+        has_next_token = true;
+        has_new_line = false;
+        truncated = false;
+        stop = STOP_TYPE_NONE;
+        stopping_word.clear();
+        stats.n_draft_tokens = stats.n_draft_accepted = stats.n_draft_verif_steps = 0;
+        n_accepted_per_pos.clear();
+        mtp_adapt.reset();
+        alora_invocation_start = -1;
+        mbatch.reset();
+        if (ctx_tgt) llama_set_sampler(ctx_tgt, id, nullptr);
+    }
+
+    void clear_optional_draft_restore() {
+        if (ctx_dft && !llama_memory_seq_rm(llama_get_memory(ctx_dft), id, -1, -1)) {
+            SLT_WRN(*this, "failed to clear draft sequence %d after optional restore failure\n", id);
+        }
+        common_speculative_clear_state(spec, id);
+        spec_draft.clear();
+        spec_prompt.clear();
+        spec_i_batch.clear();
+        spec_ckpt.clear_dft();
+        spec_is_replay = false;
+    }
+
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
 
@@ -431,6 +658,8 @@ struct server_slot {
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
 
+    mtp_adaptive_tracker mtp_adapt;
+
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
 
@@ -450,6 +679,7 @@ struct server_slot {
         stop           = STOP_TYPE_NONE;
         stopping_word  = "";
         n_sent_text    = 0;
+        stream_tokens_pending.clear();
 
         if (can_speculate()) {
             spec_draft.clear();
@@ -466,6 +696,7 @@ struct server_slot {
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
         n_accepted_per_pos.clear();
+        mtp_adapt.reset();
 
         n_predict_max = -1;
 
@@ -620,6 +851,13 @@ struct server_slot {
 
         if (n_remaining() > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
+        }
+
+        if (spec_draft.empty()) {
+            n_draft_max = mtp_adapt.get_n_max(n_draft_max);
+            if (task->params.spec_request_n_max > 0) {
+                n_draft_max = std::min(n_draft_max, task->params.spec_request_n_max);
+            }
         }
 
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
@@ -849,6 +1087,22 @@ struct server_slot {
             {"is_processing", is_processing()},
         };
 
+        // to_json runs in the serialized metrics task, never in the HTTP thread.
+        llama_memory_seq_capacity capacity = {};
+        const bool known = llama_memory_get_seq_capacity(llama_get_memory(ctx_tgt), id, &capacity);
+        res["kv_capacity"] = {{"known", known}, {"scope", "attention_kv_stream"}};
+        if (known) {
+            res["kv_capacity"] = {
+                {"known", true}, {"scope", "attention_kv_stream"},
+                {"unit", "cells"}, {"stream_id", capacity.stream_id},
+                {"stream_count", capacity.stream_count}, {"capacity_cells", capacity.capacity_cells},
+                {"used_cells", capacity.used_cells}, {"seq_cells", capacity.seq_cells},
+                {"seq_exclusive_cells", capacity.seq_exclusive_cells},
+            };
+        } else {
+            res["kv_capacity"]["reason"] = "unsupported_or_pending_memory_layout";
+        }
+
         const auto & ptask = task ? task : task_prev;
 
         if (ptask) {
@@ -1077,6 +1331,60 @@ public:
 
     server_queue    queue_tasks;
     server_response queue_results;
+    mutable slot_operation_registry slot_operations;
+    kvplan::Planner kv_admission_planner;
+    // CPU observability: atomic reads are safe from the HTTP props thread.
+    std::atomic<uint64_t> b3_limit{0}, b3_limit_rec{0}, b3_reserved{0}, b3_fenced{0}, b3_released{0}, b3_clears{0}, b3_refused{0};
+
+    uint64_t kv_admission_epoch = 0;
+    std::vector<std::optional<kvplan::Owner>> kv_admission_slot_owners;
+    bool kv_admission_release_failed = false;
+    bool kv_admission_layout_supported = false;
+    std::string kv_admission_layout_reason = "layout_not_checked";
+    uint64_t kv_admission_test_launch_count = 0;
+    uint64_t kv_admission_test_commit_count = 0;
+
+    bool kv_admission_simple_draft() const {
+        if (!ctx_dft || !spec) return false;
+        size_t active_types = 0;
+        for (const auto type : params_base.speculative.types) {
+            if (type == COMMON_SPECULATIVE_TYPE_NONE) continue;
+            if (type != COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE) return false;
+            ++active_types;
+        }
+        return active_types == 1;
+    }
+
+    // Bounded MTP support is based on the actual contexts. Qwen35 MTP reuses
+    // the target model object, but owns an attention-only context/memory; the
+    // target hybrid context owns both attention and recurrent state.
+    bool kv_admission_mtp_hybrid() const {
+        if (!ctx_tgt || !ctx_dft || !spec || !model_tgt || !llama_model_is_hybrid(model_tgt)) return false;
+        size_t active_types = 0;
+        for (const auto type : params_base.speculative.types) {
+            if (type == COMMON_SPECULATIVE_TYPE_NONE) continue;
+            if (type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP) return false;
+            ++active_types;
+        }
+        if (active_types != 1 || llama_get_model(ctx_dft) != model_tgt ||
+                llama_get_ctx_other(ctx_dft) != nullptr ||
+                llama_get_memory(ctx_dft) == llama_get_memory(ctx_tgt) ||
+                llama_model_n_layer_nextn(model_tgt) <= 0 || llama_n_rs_seq(ctx_dft) != 0) return false;
+        for (const auto & slot : slots) {
+            llama_memory_resource_capacity target = {}, draft = {};
+            if (!llama_memory_get_resource_capacity(llama_get_memory(ctx_tgt), slot.id, &target, sizeof(target)) ||
+                    !llama_memory_get_resource_capacity(llama_get_memory(ctx_dft), slot.id, &draft, sizeof(draft)) ||
+                    !target.attention_known || !target.recurrent_known ||
+                    !draft.attention_known || draft.recurrent_known ||
+                    (target.recurrent_rollback_groups != 1 &&
+                     target.recurrent_rollback_groups != llama_n_rs_seq(ctx_tgt) + 1)) return false;
+        }
+        return true;
+    }
+
+    bool kv_admission_supported_draft() const {
+        return kv_admission_simple_draft() || kv_admission_mtp_hybrid();
+    }
 
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
@@ -1084,6 +1392,11 @@ public:
     server_state_callback_t callback_state = [](server_state, json) -> void {};
 
     server_context_impl() {
+        static std::atomic<uint64_t> next_epoch{1};
+        kv_admission_epoch = next_epoch.fetch_add(1, std::memory_order_relaxed);
+        if (kv_admission_epoch == 0) {
+            kv_admission_epoch = next_epoch.fetch_add(1, std::memory_order_relaxed);
+        }
         mtmd_helper_log_set(common_log_default_callback, nullptr);
     }
 
@@ -1123,6 +1436,14 @@ private:
 
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+
+    int spec_nmax_preset = 0;
+    int spec_nmax_solo   = 0;
+    int spec_nmax_multi  = 0;
+
+    bool spec_mtp_adapt_ours = false;
+    int  spec_mtp_adapt_up_cap = 0;
+    int  spec_mtp_adapt_up_floor = 1;
 
     common_speculative_ptr spec;
 
@@ -1244,9 +1565,47 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+
+        if (!is_resume) {
+            // Change allocation before constructing contexts, but keep the original preset.
+            spec_nmax_preset = params_base.speculative.draft.n_max;
+            spec_nmax_solo   = server_spec_nmax_env("LLAMA_SPEC_NMAX_SOLO");
+            spec_nmax_multi  = server_spec_nmax_env("LLAMA_SPEC_NMAX_MULTI");
+            params_base.speculative.draft.n_max = std::max({spec_nmax_preset, spec_nmax_solo, spec_nmax_multi});
+
+            const auto & types = params_base.speculative.types;
+            const bool mtp = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != types.end();
+            if (mtp && server_spec_nmax_env("LLAMA_MTP_ADAPTIVE_UP") > 0) {
+                const int cap = server_spec_nmax_env("LLAMA_MTP_ADAPTIVE_UP_NMAX");
+                const int floor = server_spec_nmax_env("LLAMA_MTP_ADAPTIVE_UP_NMIN");
+                spec_mtp_adapt_up_cap = cap > 0 ? cap : 8;
+                spec_mtp_adapt_up_floor = std::min(floor > 0 ? floor : 3, spec_mtp_adapt_up_cap);
+                params_base.speculative.draft.n_max = std::max(params_base.speculative.draft.n_max, spec_mtp_adapt_up_cap);
+                SRV_INF("MTP hysteresis: cap=%d floor=%d\n", spec_mtp_adapt_up_cap, spec_mtp_adapt_up_floor);
+            } else if (mtp && server_spec_nmax_env("LLAMA_MTP_ADAPTIVE") > 0) {
+                spec_mtp_adapt_ours = true;
+                params_base.speculative.draft.n_max = std::max(params_base.speculative.draft.n_max, (int32_t) 4);
+                SRV_INF("%s", "MTP adaptive (per-slot): window=8 depth=1..4\n");
+            }
+        }
+        if (server_spec_nmax_env("LLAMA_SPEC_REQUIRE_P_MIN_ZERO") > 0 && params_base.speculative.draft.p_min > 0.0f) {
+            SRV_ERR("%s", "draft contract requires --spec-draft-p-min 0\n");
+            return false;
+        }
+
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
+        SRV_INF("KV admission enabled=%d scope=%s\n", params_base.kv_admission,
+                common_kv_admission_scope_name(params_base.kv_admission_scope));
+        if (params_base.kv_admission) {
+            params_base.cache_ram_mib = 0;
+            params_base.cache_idle_slots = false;
+            // Native prompt checkpoints are host snapshots, not occupied KV rows.
+            // Keep the configured bound so admitted hybrid slots can persist them.
+        }
+        slot_operations.configure_owner(params_base.slot_operation_owner);
+        slot_operations.configure_engine_id(params_base.slot_operation_engine_id);
 
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
@@ -1519,6 +1878,13 @@ private:
             SRV_TRC("%s", "speculative decoding will use checkpoints\n");
         }
 
+        // t2052: short decode warm-up at server startup, once the can_seq_rm probes have cleared the
+        // memory (a clear drops the warmed graph/scheduler cache) and before the speculative samplers
+        // are registered. It pays the CUDA/HIP capture and instantiation of the decode/verify shapes
+        // here instead of inside the first request's predicted_ms. Dummy positions are removed right
+        // away: LLAMA_DECODE_WARMUP=N sets the single-token steps (default 8, 0 disables).
+        SRV_INF("%s", "t2052: decode warm-up (target)\n");
+
         // setup slots
         SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
                 params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
@@ -1527,6 +1893,10 @@ private:
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
         }
+
+        kv_admission_slot_owners.clear();
+        kv_admission_slot_owners.resize(slots.size());
+        kv_admission_release_failed = false;
 
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
@@ -1542,10 +1912,33 @@ private:
 
         if (ctx_dft) {
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+
+            // t2052: same warm-up for the draft/MTP context. Its batches carry no outputs in the
+            // process() phase (bucketed by the MTP padding), which is also the shape that avoids the
+            // backend-sampling path while the sampler reservation is not in place yet.
+            SRV_INF("%s", "t2052: decode warm-up (draft)\n");
         }
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
+            bool has_rocm_device = false;
+            for (int i = 0; auto dev = llama_model_get_device(model_tgt, i); ++i) {
+                auto reg = ggml_backend_dev_backend_reg(dev);
+                const char * name = reg ? ggml_backend_reg_name(reg) : nullptr;
+                has_rocm_device = has_rocm_device || (name && std::strcmp(name, "ROCm") == 0);
+            }
+            const char * warmup_env = std::getenv("LLAMA_DECODE_WARMUP");
+            const char * prefill_env = std::getenv("LLAMA_DECODE_WARMUP_PREFILL");
+            const int warmup_steps = warmup_env ? std::atoi(warmup_env) : (has_rocm_device ? 0 : 8);
+            const int warmup_prefill = prefill_env ? std::atoi(prefill_env) : 512;
+            if (warmup_steps > 0 && warmup_prefill > 0 &&
+                    size_t(warmup_prefill) + 4 * size_t(warmup_steps) < llama_n_ctx_seq(ctx_tgt) &&
+                    size_t(warmup_prefill) <= llama_n_batch(ctx_tgt)) {
+                const int64_t start = ggml_time_us();
+                const bool ok = common_speculative_warmup(spec.get(), ctx_tgt, ctx_dft, 0, warmup_prefill, warmup_steps);
+                SRV_INF("decode graph warm-up: prefill = %d, steps = %d, ok = %d, %.0f ms\n",
+                        warmup_prefill, warmup_steps, int(ok), (ggml_time_us() - start) / 1000.0);
+            }
         } else {
             spec_init.reset();
             ctx_dft   = nullptr;
@@ -1578,9 +1971,12 @@ private:
                 }
             }
 
+            slot.mtp_adapt.init(spec_nmax_preset, spec_mtp_adapt_ours, spec_mtp_adapt_up_cap, spec_mtp_adapt_up_floor);
+
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                release_kv_admission_slot(id_slot);
                 queue_tasks.pop_deferred_task(id_slot);
             };
 
@@ -1592,6 +1988,28 @@ private:
             };
 
             slot.reset();
+        }
+
+        kv_admission_layout_supported = true;
+        kv_admission_layout_reason.clear();
+        const std::array<llama_context *, 2> admission_contexts = {ctx_tgt, ctx_dft};
+        for (size_t ci = 0; ci < admission_contexts.size() && kv_admission_layout_supported; ++ci) {
+            llama_context * admission_ctx = admission_contexts[ci];
+            if (!admission_ctx) continue;
+            const auto role = ci == 0 ? kvplan::Context::target : kvplan::Context::draft;
+            for (const auto & slot : slots) {
+                llama_memory_resource_capacity raw = {};
+                std::vector<kvplan::PhysicalView> physical;
+                const bool expect_recurrent = ci == 0 && (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt));
+                const bool expect_attention = !expect_recurrent || (ci == 0 && llama_model_is_hybrid(model_tgt));
+                if (!llama_memory_get_resource_capacity(llama_get_memory(admission_ctx), slot.id, &raw, sizeof(raw)) ||
+                        !kvplan::normalize_resources(role, kv_admission_epoch, raw, physical) ||
+                        !kvplan::layout_matches(physical, expect_attention, expect_recurrent)) {
+                    kv_admission_layout_supported = false;
+                    kv_admission_layout_reason = ci == 0 ? "unknown_or_invalid_target_memory_layout" : "unknown_or_invalid_draft_memory_layout";
+                    break;
+                }
+            }
         }
 
         {
@@ -1686,6 +2104,11 @@ private:
         // wiring up server queues
         queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
             return process_single_task(std::move(task), is_yielding);
+        });
+        queue_tasks.on_task_cancelled([this](const server_task & task) {
+            if (!task.slot_action.operation_id.empty()) {
+                slot_operations.cancel_before_start(task.slot_action.operation_id);
+            }
         });
         queue_tasks.on_update_slots([this]() {
             update_slots();
@@ -1805,9 +2228,14 @@ private:
         return true;
     }
 
-    server_slot * get_slot_by_id(int id_slot) {
-        // note: allow id_slot to be out of bounds (wrap around)
-        id_slot = id_slot % slots.size();
+    server_slot * get_slot_by_id(int id_slot, bool wrap = true) {
+        if (slots.empty()) {
+            return nullptr;
+        }
+        // Preserve completion routing; persistent slot operations must never alias another slot.
+        if (wrap) {
+            id_slot = id_slot % slots.size();
+        }
 
         for (server_slot & slot : slots) {
             if (slot.id == id_slot) {
@@ -2014,7 +2442,14 @@ private:
             return false;
         }
 
-        SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
+        if (common_log_no_content()) {
+            // F-053/t2400: keep the slot snapshot, drop the prompt/generated text
+            json snap = slot.to_json();
+            redact_slot_snapshot(snap);
+            SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(snap).c_str());
+        } else {
+            SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
+        }
 
         if (task.type == SERVER_TASK_TYPE_TTS) {
             GGML_ASSERT(has_cap_tts()); // should already checked in route handler
@@ -2072,7 +2507,6 @@ private:
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
-            // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
@@ -2144,6 +2578,10 @@ private:
             slot.generated_tokens.push_back(result.tok);
         }
         slot.has_next_token = true;
+
+        if (slot.task->params.stream) {
+            slot.stream_tokens_pending.push_back(result.tok);
+        }
 
         // check if there is incomplete UTF-8 character at the end
         bool incomplete = validate_utf8(slot.generated.text) < slot.generated.text.size();
@@ -2258,7 +2696,7 @@ private:
             SLT_DBG(slot, "%s", "stopped by EOS\n");
         }
 
-        SLT_DBG(slot, "n_gen = %d, n_remaining = %d, next token: %5d '%s'\n", (int) slot.stats.n_gen, slot.n_remaining(), result.tok, token_str.c_str());
+        SLT_DBG(slot, "n_gen = %d, n_remaining = %d, next token: %5d '%s'\n", (int) slot.stats.n_gen, slot.n_remaining(), result.tok, common_log_redact_content(token_str).c_str());
 
         return slot.has_next_token; // continue
     }
@@ -2362,7 +2800,10 @@ private:
             res->is_begin = true;
         } else {
             res->content = slot.generated.substr(slot.n_sent_text - tkn.text_to_send.size(), tkn.text_to_send.size());
-            res->tokens.assign(1, tkn.tok);
+            // A synthetic ASR newline carries no token and must not drain pending IDs.
+            if (tkn.tok != LLAMA_TOKEN_NULL) {
+                res->tokens.swap(slot.stream_tokens_pending);
+            }
         }
 
         res->n_decoded             = slot.stats.n_gen;
@@ -2416,7 +2857,7 @@ private:
         // in stream mode, content and tokens are already in last partial chunk
         if (slot.task->params.stream) {
             res->content     = {};
-            res->tokens      = llama_tokens{};
+            res->tokens.swap(slot.stream_tokens_pending);
         } else {
             res->content     = std::move(slot.generated);
             res->tokens      = std::move(slot.generated_tokens);
@@ -2711,16 +3152,20 @@ private:
         return true;
     }
 
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
-        // only when the list is full, otherwise short prompts keep just the oldest checkpoint
+        // Prune redundant checkpoints of previous tasks even before the list is full
+        // (upstream 5d806aa257 gated this on a full list). Otherwise a one-token cached
+        // turn can materialize a large device snapshot merely to retain two old
+        // checkpoints less than min-step apart. Current-task checkpoints and the
+        // configured capacity are unchanged.
         int64_t last = -1;
         for (auto it = slot.prompt.checkpoints.begin();
-                slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
                 it != slot.prompt.checkpoints.end(); ) {
             const auto & cur = **it;
             if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
@@ -2795,10 +3240,10 @@ private:
     }
 
     template <typename Buf>
-    static bool ckpt_read_buf(std::ifstream & ifs, Buf & buf, size_t n_avail, size_t & n_read) {
+    static bool ckpt_read_buf(std::ifstream & ifs, Buf & buf, size_t n_avail, uint64_t cap, size_t & n_read) {
         uint64_t n = 0;
-        // check the size against the bytes left in the file before allocating, the size field may be corrupted
-        if (!ckpt_read(ifs, &n, sizeof(n), n_read) || n > n_avail - n_read) {
+        if (n_read > n_avail || n_avail - n_read < sizeof(n) ||
+            !ckpt_read(ifs, &n, sizeof(n), n_read) || n > n_avail - n_read || n > cap) {
             return false;
         }
         buf.resize(n);
@@ -2875,6 +3320,14 @@ private:
             SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
             return 0;
         }
+        // Never allocate checkpoint blobs in excess of configured retention or
+        // the actual tensor/context size of this backend.
+        const auto tgt_cap = llama_state_seq_restore_file_capacity(ctx_tgt, slot.id);
+        const auto dft_cap = llama_state_seq_restore_file_capacity(ctx_dft, slot.id);
+        const auto spec_cap = common_speculative_state_max_size(spec.get());
+        if (count > (uint32_t) std::max(0, params_base.n_ctx_checkpoints)) {
+            throw std::runtime_error("slot checkpoint count exceeds configured retention");
+        }
         std::list<std::shared_ptr<common_prompt_checkpoint>> checkpoints;
         for (uint32_t i = 0; i < count; ++i) {
             auto ckpt = std::make_shared<common_prompt_checkpoint>();
@@ -2883,9 +3336,11 @@ private:
             if (!ckpt_read(ifs, &cur.n_tokens, sizeof(cur.n_tokens), n_read) ||
                 !ckpt_read(ifs, &cur.pos_min,  sizeof(cur.pos_min),  n_read) ||
                 !ckpt_read(ifs, &cur.pos_max,  sizeof(cur.pos_max),  n_read) ||
-                !ckpt_read_buf(ifs, cur.data_tgt,  n_avail, n_read) ||
-                !ckpt_read_buf(ifs, cur.data_dft,  n_avail, n_read) ||
-                !ckpt_read_buf(ifs, cur.data_spec, n_avail, n_read)) {
+                cur.n_tokens < 0 || cur.n_tokens > slot.n_ctx ||
+                !ckpt_read_buf(ifs, cur.data_tgt,  n_avail, tgt_cap, n_read) ||
+                !ckpt_read_buf(ifs, cur.data_dft,  n_avail, dft_cap, n_read) ||
+                !ckpt_read_buf(ifs, cur.data_spec, n_avail, spec_cap, n_read) ||
+                !common_speculative_state_size_valid(spec.get(), cur.data_spec.size())) {
                 SLT_WRN(slot, "truncated context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                 return 0;
             }
@@ -2895,18 +3350,16 @@ private:
                 return 0;
             }
             checkpoints.push_back(std::move(ckpt));
-            if (checkpoints.size() > (size_t) params_base.n_ctx_checkpoints) {
-                checkpoints.pop_front();
-            }
         }
-        // the slot file does not check the draft context - test-load one draft checkpoint, drop the draft data if it does not fit
-        if (ctx_dft != nullptr && !checkpoints.empty() && !checkpoints.back()->data_dft.empty()) {
-            const bool ok = checkpoints.back()->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
-            if (!ok) {
-                SLT_WRN(slot, "draft context checkpoint data in '%s' does not match the draft context - dropped\n", filepath.c_str());
-                for (auto & cur : checkpoints) {
-                    cur->clear_dft();
+        // Reject the operation instead of silently turning a saved draft into
+        // a target-only slot. The caller still owns both preimages and the lease.
+        for (const auto & cur : checkpoints) {
+            if (!cur->data_dft.empty()) {
+                const auto mem = llama_get_memory(ctx_dft);
+                if (!llama_memory_seq_rm(mem, slot.id, -1, -1) ||
+                    !cur->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                    !llama_memory_seq_rm(mem, slot.id, -1, -1)) {
+                    throw std::runtime_error("draft checkpoint does not match the destination context");
                 }
             }
         }
@@ -2956,6 +3409,7 @@ private:
     // returns the number of bytes consumed, 0 if there is no usable draft state
     // the draft starts empty unless the file holds a draft state that fits the draft context
     size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot) const {
+        common_speculative_clear_state(spec.get(), slot.id);
         if (ctx_dft != nullptr) {
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
         }
@@ -2974,8 +3428,9 @@ private:
         std::vector<uint8_t> data_dft;
         std::vector<uint8_t> data_spec;
         if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_DRAFT_VERSION ||
-            !ckpt_read_buf(ifs, data_dft,  n_avail, n_read) ||
-            !ckpt_read_buf(ifs, data_spec, n_avail, n_read)) {
+            !ckpt_read_buf(ifs, data_dft, n_avail, llama_state_seq_restore_file_capacity(ctx_dft, slot.id), n_read) ||
+            !ckpt_read_buf(ifs, data_spec, n_avail, common_speculative_state_max_size(spec.get()), n_read) ||
+            !common_speculative_state_size_valid(spec.get(), data_spec.size())) {
             SLT_WRN(slot, "invalid draft state in '%s' - ignored\n", filepath.c_str());
             return 0;
         }
@@ -2985,8 +3440,7 @@ private:
                 if (ctx_dft != nullptr) {
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
                 }
-                SLT_WRN(slot, "draft state in '%s' does not match the draft context - dropped\n", filepath.c_str());
-                return n_read;
+                throw std::runtime_error("live draft does not match the destination context");
             }
         }
         if (!data_spec.empty()) {
@@ -2994,6 +3448,549 @@ private:
         }
         SLT_INF(slot, "restored the draft state (%.3f MiB) from '%s'\n", (float) n_read / 1024 / 1024, filepath.c_str());
         return n_read;
+    }
+
+    std::string kv_admission_static_reason() const {
+        if (!model_tgt || !ctx_tgt) return "model_context_unavailable";
+        const bool any_draft_active = ctx_dft || spec || params_base.speculative.has_dft() ||
+            std::any_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                [](common_speculative_type type) { return type != COMMON_SPECULATIVE_TYPE_NONE; });
+        if (llama_model_is_hybrid(model_tgt) && any_draft_active && !kv_admission_mtp_hybrid()) return "hybrid_target_with_draft_unsupported";
+        if (llama_model_is_recurrent(model_tgt) && !llama_model_is_hybrid(model_tgt)) return "target_recurrent_memory_unsupported";
+        if (llama_model_n_swa(model_tgt) != 0) return "target_swa_memory_unsupported";
+        if (ctx_dft || spec || params_base.speculative.has_dft()) {
+            if (kv_admission_mtp_hybrid()) {
+                // The per-context raw layout above is authoritative; shared model identity is not.
+            } else if (!kv_admission_simple_draft() || !model_dft) return "unsupported_speculative_context";
+            if (!kv_admission_mtp_hybrid() && (llama_model_is_recurrent(model_dft) || llama_model_is_hybrid(model_dft))) return "draft_recurrent_or_hybrid_memory_unsupported";
+            if (!kv_admission_mtp_hybrid() && llama_model_n_swa(model_dft) != 0) return "draft_swa_memory_unsupported";
+            if (ctx_dft && llama_n_ctx_seq(ctx_dft) < slots.size()) return "draft_context_has_fewer_sequences_than_slots";
+            if (!kv_admission_mtp_hybrid() && !model_dft) return "unsupported_speculative_context";
+        } else if (std::any_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                    [](common_speculative_type type) { return type != COMMON_SPECULATIVE_TYPE_NONE; })) {
+            return "unsupported_speculative_context";
+        }
+        return {};
+    }
+
+    bool kv_admission_plan_restore_enabled() const {
+        return params_base.kv_admission && kv_admission_layout_supported && params_base.kv_admission_restore;
+    }
+
+public:
+    json b3_restore_metrics() const {
+        return json {
+                {"last_target_limit_I", b3_limit.load()},
+                {"last_target_limit_by_key", json {{"attention", b3_limit.load()}, {"recurrent", b3_limit_rec.load()}}},
+                {"reservations", b3_reserved.load()},
+                {"fences", b3_fenced.load()},
+                {"releases", b3_released.load()},
+                {"active_restore_tokens", b3_reserved.load() - b3_released.load()},
+                {"executor_clears", b3_clears.load()},
+                {"plan_refusals", b3_refused.load()},
+        };
+    }
+
+private:
+    json kv_admission_descriptor() const {
+        std::string reason = kv_admission_static_reason();
+        if (reason.empty() && !kv_admission_layout_supported) reason = kv_admission_layout_reason;
+        const bool restore_enabled = kv_admission_plan_restore_enabled();
+        return json {
+            {"version", 1},
+            {"enabled", params_base.kv_admission},
+            {"admission_scope", common_kv_admission_scope_name(params_base.kv_admission_scope)},
+            {"supported", reason.empty()},
+            {"scope", kv_admission_mtp_hybrid() ? "mtp_hybrid_target_attention_recurrent_plus_mtp_attention" :
+                (kv_admission_simple_draft() ? "simple_draft_two_attention_contexts" :
+                (model_tgt && llama_model_is_hybrid(model_tgt) ? "hybrid_attention_recurrent_no_draft" :
+                 (model_tgt && llama_model_is_recurrent(model_tgt) ? "recurrent_no_draft" : "transformer_attention_no_draft")))},
+            {"effective_slot_context", slots.empty() ? 0 : slots.front().n_ctx},
+            {"parallel_slots", params_base.n_parallel},
+            {"kv_unified", params_base.kv_unified},
+            {"engine_id", slot_operations.configured_engine_id},
+            {"engine_epoch", slot_operations.engine_epoch},
+            {"reason", reason},
+            {"plan_restore", json {
+                {"enabled", restore_enabled},
+                {"cpu_fixture_only", false},
+                {"declared_keys", json {
+                    {"attention", model_tgt && (!(llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt)) || llama_model_is_hybrid(model_tgt))},
+                    {"recurrent", model_tgt && (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt))},
+                }},
+                {"limits_by_key", json {{"attention", b3_limit.load()}, {"recurrent", b3_limit_rec.load()}}},
+                {"reader_fences", true},
+                {"output_fences", true},
+
+            }},
+        };
+    }
+
+    void release_kv_admission_slot(int id_slot) noexcept {
+        if (id_slot < 0 || (size_t) id_slot >= kv_admission_slot_owners.size()) return;
+        auto & owner = kv_admission_slot_owners[(size_t) id_slot];
+        if (!owner) return;
+        try {
+            const auto result = kv_admission_planner.native_release(*owner);
+            if (result.status == kvplan::Status::accepted || result.status == kvplan::Status::already_released) {
+                if (kv_admission_cpu_test_env("LLAMA_KV_ADMISSION_TEST_TRACE")) {
+                    SRV_INF("KV_ADMISSION_TEST release task=%" PRIu64 " slot=%d status=%s ledger_before=%zu\n",
+                            owner->task, id_slot,
+                            result.status == kvplan::Status::accepted ? "released" : "already_released",
+                            kv_admission_planner.size());
+                }
+                owner.reset();
+                return;
+            }
+            SRV_ERR("KV admission native release rejected for task=%" PRIu64 " slot=%d: %s\n",
+                    owner->task, id_slot, result.reason.c_str());
+        } catch (const std::exception & e) {
+            SRV_ERR("KV admission native release failed for slot=%d: %s\n", id_slot, e.what());
+        } catch (...) {
+            SRV_ERR("KV admission native release failed for slot=%d\n", id_slot);
+        }
+        kv_admission_release_failed = true;
+    }
+
+    using kv_admission_slot_resources = std::map<std::pair<kvplan::Context, int>, std::vector<kvplan::ResourceKey>>;
+
+    bool kv_admission_snapshots(std::vector<kvplan::Snapshot> & snapshots,
+                                kv_admission_slot_resources & resource_by_slot,
+                                std::string & reason) const {
+        std::map<kvplan::ResourceKey, kvplan::Snapshot> by_resource;
+        std::map<kvplan::ResourceKey, uint32_t> stream_counts;
+        const std::array<std::pair<kvplan::Context, llama_context *>, 2> contexts = {{
+            {kvplan::Context::target, ctx_tgt}, {kvplan::Context::draft, ctx_dft}
+        }};
+        for (const auto & context : contexts) {
+            if (!context.second) continue;
+            for (const auto & slot : slots) {
+                if (slot.id < 0 || (size_t) slot.id >= kv_admission_slot_owners.size()) {
+                    reason = "invalid_native_slot_id";
+                    return false;
+                }
+                llama_memory_resource_capacity raw = {};
+                const char * fault = kv_admission_cpu_test_env("LLAMA_KV_ADMISSION_TEST_FAULT");
+                const llama_seq_id query_seq = fault && std::strcmp(fault, "unknown") == 0 &&
+                    context.first == kvplan::Context::target && slot.id == 0 ? INT32_MAX : slot.id;
+                if (!llama_memory_get_resource_capacity(llama_get_memory(context.second), query_seq, &raw, sizeof(raw))) {
+                    reason = "unknown_memory_resource_snapshot";
+                    return false;
+                }
+                std::vector<kvplan::PhysicalView> physical;
+                const bool expect_recurrent = context.first == kvplan::Context::target &&
+                    (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt));
+                const bool expect_hybrid = context.first == kvplan::Context::target && llama_model_is_hybrid(model_tgt);
+                const bool expect_attention = !expect_recurrent || expect_hybrid;
+                const bool inject_epoch = fault && std::strcmp(fault, "epoch") == 0 && context.first == kvplan::Context::target;
+                const uint64_t snapshot_epoch = inject_epoch && kv_admission_epoch != UINT64_MAX ? kv_admission_epoch + 1 : kv_admission_epoch;
+                if (!kvplan::normalize_resources(context.first, snapshot_epoch, raw, physical) ||
+                        !kvplan::layout_matches(physical, expect_attention, expect_recurrent)) {
+                    reason = "unknown_or_invalid_memory_resource_layout";
+                    return false;
+                }
+                auto & slot_resources = resource_by_slot[std::make_pair(context.first, slot.id)];
+                const bool active = slot.is_processing();
+                const auto & owner = kv_admission_slot_owners[(size_t) slot.id];
+                if (!common_kv_admission_snapshot_owner_valid(params_base.kv_admission_scope, active, owner.has_value())) {
+                    reason = "native_owner_snapshot_mismatch";
+                    return false;
+                }
+                for (const auto & capacity : physical) {
+                    const auto key = capacity.key;
+                    slot_resources.push_back(key);
+                    if (capacity.stream_count) {
+                        const auto count = stream_counts.emplace(key, capacity.stream_count);
+                        if (!count.second && count.first->second != capacity.stream_count) {
+                            reason = "inconsistent_stream_count";
+                            return false;
+                        }
+                    }
+                    auto it = by_resource.find(key);
+                    if (it == by_resource.end()) {
+                        kvplan::Snapshot snapshot;
+                        snapshot.key = key;
+                        snapshot.known = true;
+                        snapshot.capacity = capacity.capacity;
+                        snapshot.used_real = capacity.used;
+                        it = by_resource.emplace(key, std::move(snapshot)).first;
+                    } else if (it->second.capacity != capacity.capacity || it->second.used_real != capacity.used) {
+                        reason = "inconsistent_stream_snapshot";
+                        return false;
+                    }
+                    if (active && owner.has_value()) {
+                        uint64_t total = it->second.seq_exclusive_real;
+                        const uint64_t exclusive = capacity.exclusive;
+                        if (exclusive > std::numeric_limits<uint64_t>::max() - total) {
+                            reason = "exclusive_snapshot_overflow";
+                            return false;
+                        }
+                        it->second.seq_exclusive_real = total + exclusive;
+                        kvplan::Owner snapshot_owner = *owner;
+                        const char * fault = kv_admission_cpu_test_env("LLAMA_KV_ADMISSION_TEST_FAULT");
+                        if (fault && std::strcmp(fault, "binding") == 0 && context.first == kvplan::Context::target && slot.id == 0) {
+                            ++snapshot_owner.task;
+                        }
+                        if (!it->second.exclusive_by_owner.emplace(snapshot_owner, exclusive).second) {
+                            reason = "duplicate_native_owner";
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        snapshots.reserve(by_resource.size());
+        for (auto & item : by_resource) snapshots.push_back(std::move(item.second));
+        return true;
+    }
+
+    // Credit for the resident of the already selected, idle target slot. Proof (proposal.md): the peak counts the
+    // whole sequence (prompt+output) and update_slots runs slot.mem.seq_rm(slot, p0 <= n_past, end) on target and draft
+    // before any decode that grows the sequence, so the resident exclusive cells/rows are retired or reused first.
+    // AND semantics: every resource of the slot must be known and bound, otherwise no credit at all.
+    // Everything is staged before the planner call; nothing here mutates KV or the ledger.
+    void kv_admission_resident_credit(const server_task & task, const server_slot & slot, const kvplan::Owner & owner,
+                                      const kv_admission_slot_resources & resource_by_slot,
+                                      const kvplan::Reservation & reservation,
+                                      std::vector<kvplan::Snapshot> & snapshots) const {
+        if (task.type != SERVER_TASK_TYPE_COMPLETION && task.type != SERVER_TASK_TYPE_INFILL) return;
+        if (slot.is_processing() || slot.id < 0 || (size_t) slot.id >= kv_admission_slot_owners.size() ||
+                kv_admission_slot_owners[(size_t) slot.id]) return;
+        if (task.tokens.find_next_media_chunk(0).first || slot.prompt.tokens.find_next_media_chunk(0).first) return;
+        if (owner.slot != (uint64_t) slot.id || owner.task != (uint64_t) task.id || owner.epoch != kv_admission_epoch) return;
+        std::vector<std::pair<size_t, uint64_t>> staged; // snapshot index, credit
+        const std::array<std::pair<kvplan::Context, bool>, 2> roles = {{{kvplan::Context::target, true}, {kvplan::Context::draft, ctx_dft != nullptr}}};
+        for (const auto & role : roles) {
+            if (!role.second) continue;
+            const auto resources = resource_by_slot.find({role.first, slot.id});
+            if (resources == resource_by_slot.end() || resources->second.empty()) return;
+            // Re-read the slot's own physical view at the same task boundary (both contexts already synchronized by
+            // the preflight; nothing mutates KV in between) and normalize it exactly like the snapshots.
+            llama_memory_resource_capacity raw = {};
+            std::vector<kvplan::PhysicalView> physical;
+            if (!llama_memory_get_resource_capacity(llama_get_memory(role.first == kvplan::Context::target ? ctx_tgt : ctx_dft),
+                        slot.id, &raw, sizeof(raw)) || !kvplan::normalize_resources(role.first, owner.epoch, raw, physical) ||
+                    physical.size() != resources->second.size()) return;
+            for (const auto & key : resources->second) {
+                const auto peak = reservation.peak_by_resource.find(key);
+                const auto exclusive = std::find_if(physical.begin(), physical.end(), [&key](const kvplan::PhysicalView & v) { return v.key == key; });
+                const auto snapshot = std::find_if(snapshots.begin(), snapshots.end(), [&key](const kvplan::Snapshot & v) { return v.key == key; });
+                if (peak == reservation.peak_by_resource.end() || exclusive == physical.end() ||
+                        snapshot == snapshots.end() || key.epoch != owner.epoch || exclusive->used != snapshot->used_real ||
+                        exclusive->exclusive > snapshot->used_real) return;
+                staged.emplace_back((size_t) (snapshot - snapshots.begin()), std::min<uint64_t>(exclusive->exclusive, peak->second));
+            }
+        }
+        for (const auto & item : staged) {
+            if (!item.second) continue;
+            kvplan::Owner credit_owner = owner;
+            snapshots[item.first].resident_credit_by_incoming_owner.emplace(credit_owner, item.second);
+        }
+    }
+
+    bool kv_admission_peak(const server_task & task, const server_tokens & input, const server_slot & slot,
+                           const kvplan::Owner & owner, const std::optional<kvplan::Owner> & parent,
+                           llama_context * context, const std::vector<kvplan::ResourceKey> & resources, kvplan::Reservation & out,
+                           std::string & reason, error_type & error) const {
+        if (task.id < 0 || slot.id < 0 || owner.epoch == 0 || owner.task != (uint64_t) task.id || owner.slot != (uint64_t) slot.id) {
+            reason = "invalid_native_task_or_slot_id";
+            error = ERROR_TYPE_KV_UNSUPPORTED;
+            return false;
+        }
+        if (input.find_next_media_chunk(0).first) {
+            reason = "media_cell_layout_unsupported";
+            error = ERROR_TYPE_KV_UNSUPPORTED;
+            return false;
+        }
+        if (slot.n_ctx <= 0 || !context) {
+            reason = "invalid_effective_context";
+            error = ERROR_TYPE_KV_UNSUPPORTED;
+            return false;
+        }
+        const size_t input_size = input.size();
+        const uint64_t context_capacity = llama_n_ctx_seq(context);
+        if (input_size > (size_t) std::min<uint64_t>(slot.n_ctx, context_capacity)) {
+            reason = "prompt_exceeds_effective_context";
+            error = ERROR_TYPE_KV_CAPACITY;
+            return false;
+        }
+        uint64_t output = 0;
+        if (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) {
+            int32_t n_predict = task.params.n_predict;
+            if (n_predict == -1) n_predict = params_base.n_predict;
+            if (n_predict < -1) {
+                reason = "invalid_output_limit";
+                error = ERROR_TYPE_KV_UNSUPPORTED;
+                return false;
+            }
+            const uint64_t remaining = std::min<uint64_t>(slot.n_ctx, context_capacity) - input_size;
+            output = n_predict == -1 ? remaining : (uint64_t) n_predict;
+            if (output > remaining) {
+                reason = "output_limit_exceeds_effective_context";
+                error = ERROR_TYPE_KV_CAPACITY;
+                return false;
+            }
+        } else if (task.type != SERVER_TASK_TYPE_EMBEDDING && task.type != SERVER_TASK_TYPE_RERANK) {
+            reason = "task_type_unsupported";
+            error = ERROR_TYPE_KV_UNSUPPORTED;
+            return false;
+        }
+        const uint64_t prompt = (uint64_t) input_size;
+        if (output > std::numeric_limits<uint64_t>::max() - prompt) {
+            reason = "peak_arithmetic_overflow";
+            error = ERROR_TYPE_KV_CAPACITY;
+            return false;
+        }
+        out.owner = owner;
+        out.parent = parent;
+        llama_memory_resource_capacity raw = {};
+        if (!llama_memory_get_resource_capacity(llama_get_memory(context), slot.id, &raw, sizeof(raw))) {
+            reason = "unknown_memory_resource_snapshot";
+            error = ERROR_TYPE_KV_UNSUPPORTED;
+            return false;
+        }
+        uint64_t lookahead = 0;
+        if (kv_admission_mtp_hybrid() && task.type == SERVER_TASK_TYPE_COMPLETION && output > 1) {
+            // MTP draft and target verification consume tokens already bounded by output.
+            // Clamp to both configured n_max and remaining output; verifier adds the sampled token.
+            const uint64_t configured = (uint64_t) std::max<int32_t>(0, params_base.speculative.draft.n_max);
+            lookahead = std::min<uint64_t>(configured, output - 1);
+            lookahead = std::min<uint64_t>(lookahead, std::min<uint64_t>(slot.n_ctx, context_capacity) - prompt - 1);
+        }
+        const uint64_t verifier = lookahead ? lookahead + 1 : 0;
+        const uint64_t attention_peak = std::max<uint64_t>(prompt + output, prompt + verifier);
+        if (attention_peak > std::min<uint64_t>(slot.n_ctx, context_capacity)) {
+            reason = "mtp_verifier_peak_exceeds_effective_context";
+            error = ERROR_TYPE_KV_CAPACITY;
+            return false;
+        }
+        for (const auto & resource : resources) {
+            uint64_t peak = attention_peak;
+            if (resource.kind == kvplan::Kind::recurrent_rows) {
+                if (!raw.recurrent_known || !raw.recurrent_rollback_groups ||
+                        (raw.recurrent_rollback_groups != 1 &&
+                         raw.recurrent_rollback_groups != llama_n_rs_seq(context) + 1) ||
+                        raw.recurrent_capacity_rows % raw.recurrent_rollback_groups ||
+                        raw.recurrent_used_rows % raw.recurrent_rollback_groups) {
+                    reason = "recurrent_rollback_group_derivation_missing";
+                    error = ERROR_TYPE_KV_UNSUPPORTED;
+                    return false;
+                }
+                // Preserve the root conservative transient bound for every
+                // recurrent reservation, including no-draft, parent, and MTP.
+                peak = 2;
+            }
+            if (!out.peak_by_resource.emplace(resource, peak).second) {
+                reason = "duplicate_resource_binding";
+                error = ERROR_TYPE_KV_UNSUPPORTED;
+                return false;
+            }
+        }
+        error = ERROR_TYPE_KV_CAPACITY;
+        return true;
+    }
+
+
+    bool kv_admission_preflight(server_task & task, server_slot & parent_slot,
+                                const std::vector<server_slot *> & child_slots,
+                                std::string & reason, error_type & error) {
+        if (!params_base.kv_admission) return true;
+        if (common_kv_admission_plain_bypass(params_base.kv_admission_scope)) {
+            // Keep L3 fail-closed: parent/child groups must not reach unreserved pools.
+            if (!child_slots.empty()) {
+                reason = "capacity exceeded";
+                error = ERROR_TYPE_KV_CAPACITY;
+                return false;
+            }
+            if (kv_admission_release_failed) {
+                reason = "native_release_ledger_unavailable";
+                error = ERROR_TYPE_KV_UNSUPPORTED;
+                return false;
+            }
+            return true;
+        }
+        // A memory getter is metadata only. Fence both real engines at the task boundary
+        // before observing either context, and keep dispatch serialized through commit.
+        llama_synchronize(ctx_tgt);
+        if (ctx_dft) llama_synchronize(ctx_dft);
+        if (kv_admission_release_failed) {
+            reason = "native_release_ledger_unavailable";
+            error = ERROR_TYPE_KV_UNSUPPORTED;
+            return false;
+        }
+        reason = kv_admission_static_reason();
+        if (reason.empty() && !kv_admission_layout_supported) reason = kv_admission_layout_reason;
+        if (!reason.empty()) {
+            error = ERROR_TYPE_KV_UNSUPPORTED;
+            return false;
+        }
+        if (task.type == SERVER_TASK_TYPE_COMPLETION && !child_slots.empty() && task.tokens.find_next_media_chunk(0).first) {
+            reason = "media_parent_group_unsupported";
+            error = ERROR_TYPE_KV_UNSUPPORTED;
+            return false;
+        }
+
+        std::vector<kvplan::Snapshot> snapshots;
+        kv_admission_slot_resources resource_by_slot;
+        if (!kv_admission_snapshots(snapshots, resource_by_slot, reason)) {
+            error = ERROR_TYPE_KV_UNSUPPORTED;
+            return false;
+        }
+
+        if (kv_admission_cpu_test_env("LLAMA_KV_ADMISSION_TEST_TRACE")) {
+            for (const auto & snapshot : snapshots) {
+                SRV_INF("KV_ADMISSION_TEST snapshot task=%d role=%s stream=%u capacity=%" PRIu64 " used=%" PRIu64
+                        " exclusive=%" PRIu64 " owners=%zu\n", task.id,
+                        snapshot.key.context == kvplan::Context::target ? "target" : "draft",
+                        snapshot.key.stream, snapshot.capacity, snapshot.used_real, snapshot.seq_exclusive_real,
+                        snapshot.exclusive_by_owner.size());
+            }
+            for (size_t i = 0; i < kv_admission_slot_owners.size(); ++i) {
+                if (kv_admission_slot_owners[i]) {
+                    const auto & owner = *kv_admission_slot_owners[i];
+                    SRV_INF("KV_ADMISSION_TEST ledger task=%d slot=%zu owner_task=%" PRIu64 " epoch=%" PRIu64 "\n",
+                            task.id, i, owner.task, owner.epoch);
+                }
+            }
+            const auto target = std::find_if(snapshots.begin(), snapshots.end(), [](const kvplan::Snapshot & s) {
+                return s.key.context == kvplan::Context::target;
+            });
+            const auto draft = std::find_if(snapshots.begin(), snapshots.end(), [](const kvplan::Snapshot & s) {
+                return s.key.context == kvplan::Context::draft;
+            });
+            if (target != snapshots.end() && draft != snapshots.end()) {
+                SRV_INF("KV_ADMISSION_TEST feasibility task=%d target_free=%" PRIu64 " draft_free=%" PRIu64 " launches=%" PRIu64 "\n",
+                        task.id, target->capacity - std::min(target->capacity, target->used_real),
+                        draft->capacity - std::min(draft->capacity, draft->used_real), kv_admission_test_launch_count);
+            }
+        }
+
+        const size_t count = 1 + child_slots.size();
+        std::vector<kvplan::Reservation> reservations;
+        std::vector<kvplan::Owner> owners;
+        std::vector<server_slot *> all_slots;
+        reservations.reserve(count);
+        owners.reserve(count);
+        all_slots.reserve(count);
+        const auto parent_owner = kvplan::Owner{kv_admission_epoch, (uint64_t) task.id, (uint64_t) parent_slot.id};
+        auto parent_resource = resource_by_slot.find({kvplan::Context::target, parent_slot.id});
+        if (parent_resource == resource_by_slot.end()) {
+            reason = "parent_stream_snapshot_missing";
+            error = ERROR_TYPE_KV_UNSUPPORTED;
+            return false;
+        }
+        if (kv_admission_slot_owners[(size_t) parent_slot.id]) {
+            reason = "parent_slot_has_active_reservation";
+            error = ERROR_TYPE_KV_UNSUPPORTED;
+            return false;
+        }
+        kvplan::Reservation parent_reservation;
+        if (!kv_admission_peak(task, task.tokens, parent_slot, parent_owner, std::nullopt,
+                               ctx_tgt, parent_resource->second, parent_reservation, reason, error)) return false;
+        if (ctx_dft) {
+            const auto draft_resource = resource_by_slot.find({kvplan::Context::draft, parent_slot.id});
+            if (draft_resource == resource_by_slot.end() || !kv_admission_supported_draft()) {
+                reason = "draft_resource_or_simple_binding_missing";
+                error = ERROR_TYPE_KV_UNSUPPORTED;
+                return false;
+            }
+            if (!kv_admission_peak(task, task.tokens, parent_slot, parent_owner, std::nullopt,
+                                   ctx_dft, draft_resource->second, parent_reservation, reason, error)) return false;
+        }
+        // Only the selected parent slot is credited (children: none), computed from the pre-move reservation.
+        kv_admission_resident_credit(task, parent_slot, parent_owner, resource_by_slot,
+                                     parent_reservation, snapshots);
+        reservations.push_back(std::move(parent_reservation));
+        owners.push_back(parent_owner);
+        all_slots.push_back(&parent_slot);
+
+        if (child_slots.size() != task.child_tasks.size()) {
+            reason = "parent_child_slot_count_mismatch";
+            error = ERROR_TYPE_KV_UNSUPPORTED;
+            return false;
+        }
+        for (size_t i = 0; i < child_slots.size(); ++i) {
+            server_slot * child_slot = child_slots[i];
+            const server_task & child_task = task.child_tasks[i];
+            if (child_slot->id < 0 || (size_t) child_slot->id >= kv_admission_slot_owners.size() || kv_admission_slot_owners[(size_t) child_slot->id]) {
+                reason = "child_slot_has_active_reservation";
+                error = ERROR_TYPE_KV_UNSUPPORTED;
+                return false;
+            }
+            auto child_resource = resource_by_slot.find({kvplan::Context::target, child_slot->id});
+            if (child_resource == resource_by_slot.end()) {
+                reason = "child_stream_snapshot_missing";
+                error = ERROR_TYPE_KV_UNSUPPORTED;
+                return false;
+            }
+            if (child_task.id < 0 || child_task.id_parent != task.id) {
+                reason = "invalid_child_task_identity";
+                error = ERROR_TYPE_KV_UNSUPPORTED;
+                return false;
+            }
+            const auto child_owner = kvplan::Owner{kv_admission_epoch, (uint64_t) child_task.id, (uint64_t) child_slot->id};
+            kvplan::Reservation child_reservation;
+            if (!kv_admission_peak(child_task, task.tokens, *child_slot, child_owner, parent_owner,
+                                   ctx_tgt, child_resource->second, child_reservation, reason, error)) return false;
+            if (ctx_dft) {
+                const auto draft_resource = resource_by_slot.find({kvplan::Context::draft, child_slot->id});
+                if (draft_resource == resource_by_slot.end() || !kv_admission_supported_draft()) {
+                    reason = "child_draft_resource_or_simple_binding_missing";
+                    error = ERROR_TYPE_KV_UNSUPPORTED;
+                    return false;
+                }
+                if (!kv_admission_peak(child_task, task.tokens, *child_slot, child_owner, parent_owner,
+                                       ctx_dft, draft_resource->second, child_reservation, reason, error)) return false;
+            }
+            reservations.push_back(std::move(child_reservation));
+            owners.push_back(child_owner);
+            all_slots.push_back(child_slot);
+        }
+
+        if (kv_admission_cpu_test_env("LLAMA_KV_ADMISSION_TEST_TRACE")) {
+            for (const auto & reservation : reservations) {
+                for (const auto & peak : reservation.peak_by_resource) {
+                    const auto snapshot = std::find_if(snapshots.begin(), snapshots.end(), [&peak](const kvplan::Snapshot & s) {
+                        return s.key == peak.first;
+                    });
+                    if (snapshot != snapshots.end()) {
+                        const uint64_t free = snapshot->capacity - std::min(snapshot->capacity, snapshot->used_real);
+                        SRV_INF("KV_ADMISSION_TEST demand task=%d slot=%" PRIu64 " role=%s stream=%u peak=%" PRIu64
+                                " free_real=%" PRIu64 " independently_fits=%d\n", task.id, reservation.owner.slot,
+                                peak.first.context == kvplan::Context::target ? "target" : "draft",
+                                peak.first.stream, peak.second, free, (int) (peak.second <= free));
+                    }
+                }
+            }
+        }
+
+        kvplan::Result admitted{kvplan::Status::rejected, "planner not called"};
+        admitted = kv_admission_planner.admit(snapshots, reservations);
+        if (admitted.status != kvplan::Status::accepted) {
+            reason = admitted.reason;
+            error = ERROR_TYPE_KV_CAPACITY;
+            return false;
+        }
+        if (kv_admission_cpu_test_env("LLAMA_KV_ADMISSION_TEST_TRACE")) {
+            ++kv_admission_test_commit_count;
+            SRV_INF("KV_ADMISSION_TEST commit count=%" PRIu64 " task=%d reservations=%zu\n",
+                    kv_admission_test_commit_count, task.id, reservations.size());
+        }
+        for (size_t i = 0; i < all_slots.size(); ++i) {
+            kv_admission_slot_owners[(size_t) all_slots[i]->id] = owners[i];
+        }
+        if (kv_admission_cpu_test_env("LLAMA_KV_ADMISSION_TEST_TRACE")) {
+            SRV_INF("KV_ADMISSION_TEST admitted task=%d reservations=%zu ledger_size=%zu launches=%" PRIu64 "\n",
+                    task.id, all_slots.size(), kv_admission_planner.size(), kv_admission_test_launch_count);
+        }
+        SRV_INF("KV_ADMISSION_ACCEPTED task=%d count=%zu epoch=%" PRIu64 "\n", task.id, all_slots.size(), kv_admission_epoch);
+        return true;
+    }
+
+    void kv_admission_release_unlaunched(const std::vector<server_slot *> & candidates) noexcept {
+        for (server_slot * slot : candidates) {
+            if (slot && !slot->is_processing()) release_kv_admission_slot(slot->id);
+        }
     }
 
     // returns false to decline the task, it is offered again after the decode is done
@@ -3004,6 +4001,33 @@ private:
             return false;
         }
 
+        // Any exceptional exit of a started slot writer must still become terminal
+        // after the native output fence. Deferred/yield-declined tasks remain live.
+        struct slot_writer_guard {
+            slot_operation_registry & registry;
+            std::string id;
+            llama_context * target;
+            llama_context * draft;
+            ~slot_writer_guard() {
+                if (id.empty()) return;
+                try {
+                    slot_operation_record op;
+                    if (!registry.get(id, op) || op.status != "running") return;
+                    llama_synchronize(target);
+                    if (draft) llama_synchronize(draft);
+                    registry.finish(id, "failed", nullptr, "slot writer exited before publishing a terminal result");
+                } catch (...) { /* do not replace the original exception */ }
+            }
+        } writer_guard{slot_operations, task.slot_action.operation_id, ctx_tgt, ctx_dft};
+
+        if (params_base.kv_admission && !kv_admission_plan_restore_enabled() &&
+                task.type == SERVER_TASK_TYPE_SLOT_RESTORE) {
+            if (!task.slot_action.operation_id.empty()) {
+                slot_operations.finish(task.slot_action.operation_id, "failed", {}, "KV admission B1 blocks slot restore writers");
+            }
+            send_error(task, "KV admission B1 blocks slot restore path", ERROR_TYPE_KV_UNSUPPORTED);
+            return true;
+        }
         switch (task.type) {
             case SERVER_TASK_TYPE_COMPLETION:
             case SERVER_TASK_TYPE_INFILL:
@@ -3028,6 +4052,14 @@ private:
                     }
 
                     const int id_task = task.id;
+                    if (params_base.kv_admission && (task.id < 0 || task.id_slot < -1 ||
+                            (task.id_slot >= 0 && (size_t) task.id_slot >= slots.size()))) {
+                        send_error(task, "KV admission refused: invalid_native_task_or_slot_id", ERROR_TYPE_KV_UNSUPPORTED);
+                        for (const auto & child : task.child_tasks) {
+                            send_error(child, "KV admission refused: invalid_native_task_or_slot_id", ERROR_TYPE_KV_UNSUPPORTED);
+                        }
+                        break;
+                    }
 
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
 
@@ -3063,19 +4095,98 @@ private:
                         }
                     }
 
-                    // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
-                        update_prompt_cache(*slot, task);
+                    // Keep allocation failures before planner commit. This list also
+                    // covers partially launched parent/child groups for unwind.
+                    std::vector<server_slot *> attempted;
+                    try {
+                        attempted.reserve(1 + child_slots.size());
+                        attempted.push_back(slot);
+                        attempted.insert(attempted.end(), child_slots.begin(), child_slots.end());
+                    } catch (const std::bad_alloc &) {
+                        send_error(task, "KV admission launch bookkeeping allocation failure", ERROR_TYPE_KV_CAPACITY);
+                        for (const auto & child : task.child_tasks) {
+                            send_error(child, "KV admission launch bookkeeping allocation failure", ERROR_TYPE_KV_CAPACITY);
+                        }
+                        break;
                     }
 
-                    if (task.is_parent()) {
-                        if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
-                            SRV_ERR("failed to launch slot with parent task, id_task = %d\n", id_task);
-                            break; // drop the task
+                    if (params_base.kv_admission) {
+                        std::string reason;
+                        error_type error = ERROR_TYPE_KV_UNSUPPORTED;
+                        bool admitted = false;
+                        try {
+                            admitted = kv_admission_preflight(task, *slot, child_slots, reason, error);
+                        } catch (const std::bad_alloc &) {
+                            reason = "admission_allocation_failure";
+                            error = ERROR_TYPE_KV_CAPACITY;
                         }
-                    } else if (!launch_slot_with_task(*slot, std::move(task))) {
-                        SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
-                        break; // drop the task
+                        if (!admitted) {
+                            // A preflight exception after commit must not strand unlaunched owners.
+                            kv_admission_release_unlaunched(attempted);
+                            if (kv_admission_cpu_test_env("LLAMA_KV_ADMISSION_TEST_TRACE")) {
+                                SRV_INF("KV_ADMISSION_TEST refused task=%d reason=%s launches=%" PRIu64 " ledger_release_failed=%d\n",
+                                        task.id, reason.c_str(), kv_admission_test_launch_count,
+                                        (int) kv_admission_release_failed);
+                                std::vector<kvplan::Snapshot> after;
+                                kv_admission_slot_resources resources_after;
+                                std::string after_reason;
+                                if (kv_admission_snapshots(after, resources_after, after_reason)) {
+                                    for (const auto & snapshot : after) {
+                                        SRV_INF("KV_ADMISSION_TEST after_refusal task=%d role=%s stream=%u capacity=%" PRIu64 " used=%" PRIu64
+                                                " exclusive=%" PRIu64 " owners=%zu\n", task.id,
+                                                snapshot.key.context == kvplan::Context::target ? "target" : "draft",
+                                                snapshot.key.stream, snapshot.capacity, snapshot.used_real, snapshot.seq_exclusive_real,
+                                                snapshot.exclusive_by_owner.size());
+                                    }
+                                } else {
+                                    SRV_INF("KV_ADMISSION_TEST after_refusal_snapshot_unavailable task=%d reason=%s\n",
+                                            task.id, after_reason.c_str());
+                                }
+                                for (size_t i = 0; i < kv_admission_slot_owners.size(); ++i) {
+                                    if (kv_admission_slot_owners[i]) {
+                                        const auto & owner = *kv_admission_slot_owners[i];
+                                        SRV_INF("KV_ADMISSION_TEST after_refusal_ledger task=%d slot=%zu owner_task=%" PRIu64 " epoch=%" PRIu64 "\n",
+                                                task.id, i, owner.task, owner.epoch);
+                                    }
+                                }
+                                SRV_INF("KV_ADMISSION_TEST after_refusal_ledger_size task=%d size=%zu\n", task.id,
+                                        kv_admission_planner.size());
+                            }
+                            send_error(task, "KV admission refused: " + reason, error);
+                            for (const auto & child : task.child_tasks) {
+                                send_error(child, "KV admission refused: " + reason, error);
+                            }
+                            break;
+                        }
+                    }
+
+                    bool launched = false;
+                    try {
+                        // Loading a prompt cache entry can replace real occupancy. Do not
+                        // change a slot's state underneath its active reservation.
+                        if (!params_base.kv_admission && plan.update_cache && prompt_cache) {
+                            update_prompt_cache(*slot, task);
+                        }
+                        if (task.is_parent()) {
+                            launched = launch_slots_with_parent_task(*slot, child_slots, std::move(task));
+                        } else {
+                            launched = launch_slot_with_task(*slot, std::move(task));
+                        }
+                    } catch (const std::exception & e) {
+                        for (server_slot * attempted_slot : attempted) {
+                            if (attempted_slot && attempted_slot->is_processing()) attempted_slot->release();
+                        }
+                        kv_admission_release_unlaunched(attempted);
+                        send_error(id_task, std::string("Failed to launch task: ") + e.what(), ERROR_TYPE_SERVER);
+                        break;
+                    }
+                    if (!launched) {
+                        for (server_slot * attempted_slot : attempted) {
+                            if (attempted_slot && attempted_slot->is_processing()) attempted_slot->release();
+                        }
+                        kv_admission_release_unlaunched(attempted);
+                        SRV_ERR("failed to launch slot group, id_task = %d\n", id_task);
+                        break;
                     }
 
                     cache_idle_slots();
@@ -3178,6 +4289,26 @@ private:
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                     res->metrics             = metrics;
 
+                    // The opt-in integration gate observes mutable admission state
+                    // only here, on the same loop that owns slots and the ledger.
+                    if (kv_admission_cpu_test_env("LLAMA_KV_ADMISSION_TEST_DRIVER") ||
+                            kv_admission_cpu_test_env("LLAMA_KV_ADMISSION_TEST_OBSERVE")) {
+                        json owners = json::array();
+                        for (size_t i = 0; i < kv_admission_slot_owners.size(); ++i) {
+                            if (kv_admission_slot_owners[i]) {
+                                const auto & owner = *kv_admission_slot_owners[i];
+                                owners.push_back({{"epoch", owner.epoch}, {"task", owner.task}, {"slot", owner.slot}});
+                            }
+                        }
+                        res->kv_admission_test_snapshot = {
+                            {"launch_count", kv_admission_test_launch_count},
+                            {"commit_count", kv_admission_test_commit_count},
+                            {"ledger_size", kv_admission_planner.size()},
+                            {"release_failed", kv_admission_release_failed},
+                            {"owners", std::move(owners)},
+                        };
+                    }
+
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
                     }
@@ -3194,7 +4325,12 @@ private:
                             n_idle_slots++;
                         }
 
-                        slots_data.push_back(slot.to_json(slots_debug == 0));
+                        auto data = slot.to_json(slots_debug == 0);
+                        data["state_version"] = llama_state_seq_file_version(ctx_tgt);
+                        if (const char * layout = llama_state_seq_layout_id(ctx_tgt); *layout) {
+                            data["state_layout"] = layout;
+                        }
+                        slots_data.push_back(std::move(data));
                     }
                     SRV_DBG("n_idle_slots = %d\n", n_idle_slots);
 
@@ -3208,17 +4344,21 @@ private:
             case SERVER_TASK_TYPE_SLOT_SAVE:
                 {
                     const int id_slot = task.slot_action.id_slot;
-                    server_slot * slot = get_slot_by_id(id_slot);
+                    server_slot * slot = get_slot_by_id(id_slot, false);
                     if (slot == nullptr) {
+                        slot_operations.finish(task.slot_action.operation_id, "failed", nullptr, "Invalid slot ID");
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
+                        slot_operations.set_status(task.slot_action.operation_id, "deferred");
                         queue_tasks.defer(std::move(task));
                         break;
                     }
+
+                    slot_operations.set_status(task.slot_action.operation_id, "running");
 
                     const int64_t t_start = ggml_time_us();
 
@@ -3229,6 +4369,7 @@ private:
                     try {
                         packed = slot->prompt.tokens.serialize();
                     } catch (const std::exception & err) {
+                        slot_operations.finish(task.slot_action.operation_id, "failed", nullptr, err.what());
                         send_error(task, err.what(), ERROR_TYPE_NOT_SUPPORTED);
                         break;
                     }
@@ -3238,18 +4379,21 @@ private:
                         ctx_tgt, filepath.c_str(), slot->id,
                         reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
                     if (nwrite == 0) {
+                        slot_operations.finish(task.slot_action.operation_id, "failed", nullptr, "Unable to save slot");
                         send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
                         break;
                     }
 
                     size_t nwrite_ckpt = 0;
                     if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
+                        slot_operations.finish(task.slot_action.operation_id, "failed", nullptr, "Incomplete context checkpoints");
                         send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
                         break;
                     }
 
                     size_t nwrite_dft = 0;
                     if (!save_slot_draft(filepath, *slot, nwrite_dft)) {
+                        slot_operations.finish(task.slot_action.operation_id, "failed", nullptr, "Incomplete draft state");
                         send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
                         break;
                     }
@@ -3264,36 +4408,251 @@ private:
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
                     res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
+                    res->n_checkpoints = slot->prompt.checkpoints.size();
                     res->t_ms     = t_save_ms;
+                    slot_operations.finish(task.slot_action.operation_id, "completed", res->to_json());
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_RESTORE:
                 {
                     const int id_slot = task.slot_action.id_slot;
-                    server_slot * slot = get_slot_by_id(id_slot);
+                    server_slot * slot = get_slot_by_id(id_slot, false);
                     if (slot == nullptr) {
+                        slot_operations.finish(task.slot_action.operation_id, "failed", nullptr, "Invalid slot ID");
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
+                        slot_operations.set_status(task.slot_action.operation_id, "deferred");
                         queue_tasks.defer(std::move(task));
                         break;
                     }
+
+                    slot_operations.set_status(task.slot_action.operation_id, "running");
 
                     const int64_t t_start = ggml_time_us();
 
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
-                    size_t nread = 0;
+                    // When kv_admission is active, plan_restore reserves resources BEFORE
+                    // clearing prior slot state. Clear occurs only after an admitted plan.
+                    std::unique_ptr<kvplan::RestorePlan> rplan;
+                    std::optional<kvplan::Owner> restore_owner;
+                    kvplan::RestoreKeyMap tgt_keys, dft_keys; // (kind,stream) -> key; no single-key fallback
+                    std::vector<kvplan::ResourceKey> declared;
+                    struct RestoreLease {
+                        kvplan::Planner * planner = nullptr;
+                        kvplan::RestorePlan * plan = nullptr;
+                        kvplan::Owner * owner = nullptr;
+                        llama_context * target = nullptr;
+                        llama_context * draft = nullptr;
+                        bool released = false;
+                        std::atomic<uint64_t> * fences = nullptr;
+                        std::atomic<uint64_t> * releases = nullptr;
+                        void release() noexcept {
+                            if (released || !planner || !plan || !owner) return;
+                            llama_synchronize(target);
+                            if (draft) llama_synchronize(draft);
+                            const bool fenced = planner->fence_restore(plan->token);
+                            if (fenced && fences) ++*fences;
+                            const auto result = planner->native_release(*owner);
+                            if (result.status == kvplan::Status::accepted && releases) ++*releases;
+                            SRV_INF("B3_RESTORE fence=%d release=%d ledger=%zu\n", fenced,
+                                    result.status == kvplan::Status::accepted, planner->size());
+                            released = true;
+                        }
+                        ~RestoreLease() { release(); }
+                    } lease{&kv_admission_planner, nullptr, nullptr, ctx_tgt, ctx_dft, false, &b3_fenced, &b3_released};
+
+                    if (kv_admission_plan_restore_enabled()) {
+                        llama_synchronize(ctx_tgt);
+                        if (ctx_dft) llama_synchronize(ctx_dft);
+
+                        std::string snap_reason;
+                        std::vector<kvplan::Snapshot> snapshots;
+                        kv_admission_slot_resources resource_by_slot;
+                        if (!kv_admission_snapshots(snapshots, resource_by_slot, snap_reason)) {
+                            llama_synchronize(ctx_tgt);
+                            if (ctx_dft) llama_synchronize(ctx_dft);
+                            slot_operations.finish(task.slot_action.operation_id, "failed", nullptr, "Snapshot derivation failed: " + snap_reason);
+                            send_error(task, "KV admission snapshot failed", ERROR_TYPE_KV_UNSUPPORTED);
+                            break;
+                        }
+
+                        const auto tgt_it = resource_by_slot.find({kvplan::Context::target, slot->id});
+                        if (tgt_it == resource_by_slot.end()) {
+                            llama_synchronize(ctx_tgt);
+                            if (ctx_dft) llama_synchronize(ctx_dft);
+                            slot_operations.finish(task.slot_action.operation_id, "failed", nullptr, "Missing target resource key");
+                            send_error(task, "Missing target resource key", ERROR_TYPE_KV_UNSUPPORTED);
+                            break;
+                        }
+                        const bool tgt_rec = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
+                        const bool tgt_att = !tgt_rec || llama_model_is_hybrid(model_tgt);
+                        auto refuse_restore = [&](const std::string & why) {
+                            ++b3_refused;
+                            SRV_INF("B3_RESTORE plan_refused=%s clears=%" PRIu64 "\n", why.c_str(), b3_clears.load());
+                            llama_synchronize(ctx_tgt);
+                            if (ctx_dft) llama_synchronize(ctx_dft);
+                            slot_operations.finish(task.slot_action.operation_id, "failed", nullptr, "KV admission restore refused: " + why);
+                            send_error(task, "KV admission restore refused: " + why, ERROR_TYPE_KV_CAPACITY);
+                        };
+                        {
+                            // (kind,stream)->key map of the destination slot: hybrid = attention + recurrent. Any key of an
+                            // unknown kind, duplicate pair or missing declared kind is refused_unsupported_layout, zero clear.
+                            bool ok = true;
+                            for (const auto & k : tgt_it->second) ok = tgt_keys.add(k) && ok;
+                            ok = ok && tgt_keys.keys.size() == size_t(tgt_att) + size_t(tgt_rec) &&
+                                 tgt_keys.has(kvplan::Kind::attention_cells) == tgt_att && tgt_keys.has(kvplan::Kind::recurrent_rows) == tgt_rec;
+                            if (ctx_dft) {
+                                const auto dft_it = resource_by_slot.find({kvplan::Context::draft, slot->id});
+                                if (dft_it != resource_by_slot.end()) {
+                                    for (const auto & k : dft_it->second) {
+                                        if (k.kind == kvplan::Kind::attention_cells) ok = dft_keys.add(k) && ok;
+                                    }
+                                }
+                            }
+                            if (!ok || !kvplan::restore_declared_keys(resource_by_slot, tgt_att, tgt_rec, ctx_dft != nullptr, declared)) {
+                                refuse_restore("refused_unsupported_layout: target key map differs from declared layout");
+                                break;
+                            }
+                        }
+
+                        restore_owner = kvplan::Owner{kv_admission_epoch, (uint64_t) task.id, (uint64_t) slot->id};
+                        // CPU-only negative fixture: exercise a genuine typed-plan refusal.
+#ifdef LLAMA_B3_CPU_FIXTURES
+                        const char * refuse = std::getenv("LLAMA_B3_CPU_REFUSE_PLAN_ONCE");
+                        static std::atomic<bool> refused_once{false};
+                        if (refuse && std::string(refuse) == "1" && !refused_once.exchange(true) && !snapshots.empty()) {
+                            snapshots.front().known = false;
+                            SRV_WRN("%s\n", "B3_CPU_UNKNOWN_SNAPSHOT injected");
+                        }
+#endif
+                        if (tgt_rec) {
+                            // D1: replacement credit of the destination's own recurrent cells, from its physical view.
+                            llama_memory_resource_capacity raw = {};
+                            std::vector<kvplan::PhysicalView> dest;
+                            std::string credit_reason;
+                            if (!llama_memory_get_resource_capacity(llama_get_memory(ctx_tgt), slot->id, &raw, sizeof(raw)) ||
+                                    !kvplan::normalize_resources(kvplan::Context::target, kv_admission_epoch, raw, dest) ||
+                                    !kvplan::apply_restore_credit(dest, *restore_owner, snapshots, credit_reason)) {
+                                refuse_restore("refused_unsupported_layout: " + (credit_reason.empty() ? std::string("destination view unknown") : credit_reason));
+                                break;
+                            }
+                        }
+#ifdef LLAMA_B3_LIMIT_FIXTURE
+                        // TEST-ONLY (never compiled in production): force the restore limit I of the target resource
+                        // (attention / recurrent) to an exact value by faking the physical occupancy seen by the planner.
+                        // Planner, ledger and loader logic are untouched.
+                        for (const auto & fx : {std::make_pair("LLAMA_B3_FIXTURE_RESTORE_LIMIT", kvplan::Kind::attention_cells),
+                                                std::make_pair("LLAMA_B3_FIXTURE_RESTORE_LIMIT_REC", kvplan::Kind::recurrent_rows)}) {
+                            if (const char * force = std::getenv(fx.first)) {
+                                char * end = nullptr;
+                                const unsigned long long n = std::strtoull(force, &end, 10);
+                                if (end != force && *end == 0 && kvplan::apply_limit_fixture(snapshots, fx.second, n)) {
+                                    SRV_WRN("B3_LIMIT_FIXTURE %s forced limit_I=%llu\n", fx.first, n);
+                                }
+                            }
+                        }
+#endif
+                        rplan = std::make_unique<kvplan::RestorePlan>(kv_admission_planner.plan_restore(snapshots, *restore_owner, declared));
+                        if (rplan->kind != kvplan::RestorePlan::Kind::ok) {
+                            ++b3_refused;
+                            SRV_INF("B3_RESTORE plan_refused=%s clears=%" PRIu64 "\n", rplan->reason.c_str(), b3_clears.load());
+                            // Budget or admission refused: ZERO clear performed, prior slot state remains intact.
+                            llama_synchronize(ctx_tgt);
+                            if (ctx_dft) llama_synchronize(ctx_dft);
+                            slot_operations.finish(task.slot_action.operation_id, "failed", nullptr, "KV admission restore refused: " + rplan->reason);
+                            send_error(task, "KV admission restore refused: " + rplan->reason, ERROR_TYPE_KV_CAPACITY);
+                            break;
+                        }
+                        ++b3_reserved;
+                        b3_limit = 0; b3_limit_rec = 0;
+                        for (const auto & item : tgt_keys.keys) {
+                            const uint64_t lim = rplan->token.limit(item.second).value_or(0);
+                            (item.second.kind == kvplan::Kind::recurrent_rows ? b3_limit_rec : b3_limit) = lim;
+                        }
+                        SRV_INF("B3_RESTORE reserved limit_I=%" PRIu64 " limit_rec=%" PRIu64 " ledger=%zu\n", b3_limit.load(), b3_limit_rec.load(), kv_admission_planner.size());
+                        lease.plan = rplan.get();
+                        lease.owner = &*restore_owner;
+                    }
+
+                    // The null-output probe only reads the header/count, without mutating the slot.
+                    size_t n_packed = 0;
+                    if (llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, nullptr, 0, &n_packed) == 0) {
+                        const char * reason = llama_state_seq_restore_error(ctx_tgt);
+                        lease.release();
+                        slot_operations.finish(task.slot_action.operation_id, "failed", nullptr,
+                                *reason ? reason : "invalid or incompatible slot save header");
+                        send_error(task, std::string("Unable to restore slot: ") +
+                                (*reason ? reason : "invalid or incompatible slot save header"), ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
+                    // Capture preimages before letting the state reader touch live tensors.
+                    // Keep the old tokens/metadata until target, checkpoint and draft parsing succeed.
+                    auto snapshot = [id = slot->id, admitted = !!rplan](llama_context * ctx) {
+                        std::vector<uint8_t> bytes;
+                        if (ctx) {
+                            llama_synchronize(ctx);
+                            const auto size = llama_state_seq_get_size(ctx, id);
+                            const auto cap = llama_state_seq_restore_file_capacity(ctx, id);
+                            if (!size || (admitted && !cap) || (cap && size > cap)) {
+                                throw std::runtime_error("current sequence exceeds rollback preimage bound");
+                            }
+                            bytes.resize(size);
+                            if (llama_state_seq_get_data(ctx, bytes.data(), bytes.size(), id) != bytes.size()) {
+                                throw std::runtime_error("could not snapshot current sequence");
+                            }
+                        }
+                        return bytes;
+                    };
+                    std::vector<uint8_t> old_tgt, old_dft, old_spec;
+                    decltype(slot->prompt.checkpoints) old_ckpt;
+                    bool touched = false;
+                    bool touched_trailers = false;
+                    size_t nread = 0, nread_ckpt = 0, nread_dft = 0;
                     try {
-                        size_t n_packed = 0;
-                        llama_tokens packed;
-                        nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, nullptr, 0, &n_packed);
-                        if (nread != 0) {
-                            packed.resize(std::max<size_t>(1, n_packed));
+                        old_tgt = snapshot(ctx_tgt);
+                        old_dft = snapshot(ctx_dft);
+                        common_speculative_get_state(spec.get(), slot->id, old_spec);
+
+                        llama_tokens packed(std::max<size_t>(1, n_packed));
+                        if (rplan) {
+                            struct RestoreConsumerBridge {
+                                kvplan::Planner * planner;
+                                kvplan::RestoreToken * token;
+                                const kvplan::RestoreKeyMap * map;
+                                uint64_t unmapped = 0;
+                                static bool consume(void * user, uint32_t kind, uint32_t stream, uint64_t count) {
+                                    auto * b = static_cast<RestoreConsumerBridge *>(user);
+                                    return kvplan::restore_consume(*b->planner, *b->token, *b->map, kind, stream, count, b->unmapped);
+                                }
+                            } bridge{&kv_admission_planner, &rplan->token, &tgt_keys};
+                            llama_state_seq_limits limits{};
+                            limits.user = &bridge;
+                            limits.consume = RestoreConsumerBridge::consume;
+#ifdef LLAMA_G1_TEST_LATE_WRITE
+                            if (std::getenv("LLAMA_G1_TEST_LATE_WRITE")) {
+                                limits.before_tensor_write = +[](void *, uint64_t) {
+                                    // Fail the second tensor write, after at least one real write.
+                                    static std::atomic<unsigned> writes{0};
+                                    if (++writes != 2) return true;
+                                    SRV_INF("%s\n", "G1_CPU_FAIL_SECOND_TENSOR_WRITE");
+                                    return false;
+                                };
+                            }
+#endif
+                            limits.max_tensor_bytes = llama_state_seq_restore_tensor_capacity(ctx_tgt);
+                            limits.max_snapshot_bytes = llama_state_seq_restore_file_capacity(ctx_tgt, slot->id);
+                            nread = llama_state_seq_load_file_bounded(ctx_tgt, filepath.c_str(), slot->id, packed.data(), packed.size(), &n_packed, &limits);
+                            touched = limits.mutation_started;
+                            b3_clears += limits.clear_count;
+                        } else {
+                            touched = true;
                             nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, packed.data(), packed.size(), &n_packed);
                         }
                         if (nread == 0) {
@@ -3302,26 +4661,55 @@ private:
                         packed.resize(n_packed);
 
                         server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
-
-                        if (restored.size() > (size_t) slot->n_ctx) {
-                            throw std::runtime_error("Restored prompt does not fit in the slot context");
-                        }
-
-                        if (!restored.validate(ctx_tgt)) {
+                        if (restored.size() > (size_t) slot->n_ctx || !restored.validate(ctx_tgt)) {
                             throw std::runtime_error("Invalid tokens in slot save file");
                         }
 
+                        old_ckpt.swap(slot->prompt.checkpoints);
+                        touched_trailers = true;
+                        nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
+                        nread_dft = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                        if (std::filesystem::file_size(filepath) != nread + nread_ckpt + nread_dft) {
+                            throw std::runtime_error("invalid slot checkpoint/draft trailer");
+                        }
+                        llama_synchronize(ctx_tgt);
+                        if (ctx_dft) {
+                            llama_synchronize(ctx_dft);
+                        }
+                        // Keep the checkpoints just parsed while resetting the remaining prompt metadata.
+                        auto checkpoints = std::move(slot->prompt.checkpoints);
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
+                        slot->prompt.checkpoints = std::move(checkpoints);
                     } catch (const std::exception & err) {
-                        slot->prompt_clear();
-                        send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
+                        auto rollback = [id = slot->id](llama_context * ctx, const std::vector<uint8_t> & bytes) {
+                            if (!ctx) {
+                                return true;
+                            }
+                            llama_synchronize(ctx);
+                            llama_memory_seq_rm(llama_get_memory(ctx), id, -1, -1);
+                            const bool ok = llama_state_seq_set_data(ctx, bytes.data(), bytes.size(), id) == bytes.size();
+                            llama_synchronize(ctx);
+                            return ok;
+                        };
+                        bool rolled_back = !touched || rollback(ctx_tgt, old_tgt);
+                        if (touched_trailers) {
+                            rolled_back = rollback(ctx_dft, old_dft) && rolled_back;
+                            common_speculative_set_state(spec.get(), slot->id, old_spec);
+                            slot->prompt.checkpoints.swap(old_ckpt);
+                        }
+                        lease.release();
+                        slot_operations.finish(task.slot_action.operation_id, "failed", nullptr, err.what());
+                        if (!rolled_back) {
+                            slot->prompt_clear();
+                            send_error(task, "Unable to roll back failed slot restore", ERROR_TYPE_SERVER);
+                        } else {
+                            send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
+                        }
                         break;
                     }
 
-                    // nread is the end offset of the llama state payload within the file
-                    const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
-                    const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                    lease.release();
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -3333,33 +4721,42 @@ private:
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
                     res->n_bytes  = nread + nread_ckpt + nread_dft;
+                    res->n_checkpoints = slot->prompt.checkpoints.size();
                     res->t_ms     = t_restore_ms;
+                    slot_operations.finish(task.slot_action.operation_id, "completed", res->to_json());
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_ERASE:
                 {
                     const int id_slot = task.slot_action.id_slot;
-                    server_slot * slot = get_slot_by_id(id_slot);
+                    server_slot * slot = get_slot_by_id(id_slot, false);
                     if (slot == nullptr) {
+                        slot_operations.finish(task.slot_action.operation_id, "failed", nullptr, "Invalid slot ID");
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
+                        slot_operations.set_status(task.slot_action.operation_id, "deferred");
                         queue_tasks.defer(std::move(task));
                         break;
                     }
 
+                    slot_operations.set_status(task.slot_action.operation_id, "running");
+
                     // Erase token cache
                     const size_t n_erased = slot->prompt.tokens.size();
 
-                    slot->prompt_clear();
+                    slot->clear_after_restore_failure();
+                    llama_synchronize(ctx_tgt);
+                    if (ctx_dft) llama_synchronize(ctx_dft);
 
                     auto res = std::make_unique<server_task_result_slot_erase>();
                     res->id       = task.id;
                     res->id_slot  = id_slot;
                     res->n_erased = n_erased;
+                    slot_operations.finish(task.slot_action.operation_id, "completed", res->to_json());
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_GET_LORA:
@@ -3836,6 +5233,19 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        int n_gen_slots = 0;
+        iterate(slots, [&](server_slot & slot) {
+            n_gen_slots += slot.state == SLOT_STATE_GENERATING;
+        });
+        // LLAMA_SPEC_MAX_SLOTS=N (default 0 = no limit): no new drafts while more than N slots are
+        // generating. With several users the verify batches leave the small-batch decode kernels and
+        // drafting costs more than it saves. Port of the t1736/t1822 production knob.
+        static const int spec_max_slots = [] { const char * e = getenv("LLAMA_SPEC_MAX_SLOTS"); return e ? atoi(e) : 0; }();
+        const bool spec_skip = spec_max_slots > 0 && n_gen_slots > spec_max_slots;
+        const int spec_nmax_step = n_gen_slots <= 1 ?
+            (spec_nmax_solo > 0 ? spec_nmax_solo : (spec_nmax_multi > 0 ? spec_nmax_preset : 0)) :
+            (spec_nmax_multi > 0 ? spec_nmax_multi : (spec_nmax_solo > 0 ? spec_nmax_preset : 0));
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -3861,7 +5271,11 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                // a slot with a partial draft to reuse keeps it; only new drafts are skipped
+                int n_draft_max = spec_skip && slot.spec_draft.empty() ? 0 : slot.get_n_draft_max();
+                if (spec_nmax_step > 0 && slot.spec_draft.empty()) {
+                    n_draft_max = std::min(n_draft_max, spec_nmax_step);
+                }
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -3971,6 +5385,11 @@ private:
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+
+        // Limit only mixed prompt/decode work; never alter configured context, KV or slots.
+        static const int32_t decode_prio_prompt_tokens = server_decode_prio_prompt_tokens(
+            std::getenv("NVIDIA_IK_DECODE_PRIO_PROMPT_TOKENS"));
+        n_batch = server_decode_prio_batch_limit(n_batch, batch.size(), decode_prio_prompt_tokens);
 
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
@@ -4933,7 +6352,12 @@ private:
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
 
+
                 GGML_ASSERT(accepted.size() >= 1);
+
+                if (!slot.spec_is_replay && synth_probs.empty()) {
+                    slot.mtp_adapt.update(n_draft, accepted.size() - 1);
+                }
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
@@ -4941,6 +6365,7 @@ private:
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -5193,6 +6618,7 @@ llama_context * server_context::get_llama_context() const {
     return impl->ctx_tgt;
 }
 
+
 server_response_reader server_context::get_response_reader() {
     return impl->get_response_reader();
 }
@@ -5230,6 +6656,7 @@ server_context_meta server_context::get_meta() const {
         /* json_ui_settings        */ impl->json_ui_settings,
         /* slot_n_ctx              */ impl->n_ctx_slot(),
         /* pooling_type            */ llama_pooling_type(impl->ctx_tgt),
+        /* kv_admission           */ impl->kv_admission_descriptor(),
 
         /* chat_params             */ impl->chat_params,
         /* chat_template_caps      */ common_chat_templates_get_caps(impl->chat_params.tmpls.get()),
@@ -5252,6 +6679,9 @@ server_context_meta server_context::get_meta() const {
         /* model_n_params          */ llama_model_n_params(impl->model_tgt),
         /* model_size              */ llama_model_size(impl->model_tgt),
         /* model_ftype             */ ftype_name,
+        /* state_version           */ llama_state_seq_file_version(impl->ctx_tgt),
+        /* state_layout            */ llama_state_seq_layout_id(impl->ctx_tgt),
+        /* state_layout_descriptor */ llama_state_seq_layout_descriptor(impl->ctx_tgt),
     };
 }
 
@@ -5654,6 +7084,25 @@ static json get_res_models(const server_context_meta & meta) {
     };
 }
 
+static json server_state_contract(const server_context_meta & meta) {
+    json state_contract = {
+        {"contract", "mainline-v1.0.0+fork-" + std::string(llama_commit())},
+        {"family", "mainline-v1.0.0+fork"},
+        {"state_version", meta.state_version},
+        {"read_versions", json::array({meta.state_version})},
+        {"write_versions", json::array({meta.state_version})},
+        {"compat_v2", false},
+        {"kv_layout", "upstream-v1.0.0-rotation"},
+    };
+    if (!meta.state_layout.empty()) {
+        state_contract["state_layout"] = meta.state_layout;
+        state_contract["state_layout_descriptor"] = meta.state_layout_descriptor;
+        state_contract["kv_layout"] = "upstream-v1.0.0-rotation+" + meta.state_layout;
+    }
+
+    return state_contract;
+}
+
 static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping) {
     // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
 
@@ -5689,6 +7138,8 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "bos_token",                   meta.bos_token_str },
         { "eos_token",                   meta.eos_token_str },
         { "build_info",                  meta.build_info },
+        { "kv_admission",                meta.kv_admission },
+        { "state_contract",              server_state_contract(meta) },
         { "is_sleeping",                 is_sleeping },
         { "cors_proxy_enabled",          params.ui_mcp_proxy },
         { "ui_agent",                    params.ui_agent },
@@ -5840,6 +7291,9 @@ void server_routes::init_routes() {
 
         auto * res_task = dynamic_cast<server_task_result_slots*>(result.get());
         GGML_ASSERT(res_task != nullptr);
+        if (!res_task->kv_admission_test_snapshot.is_null()) {
+            res->headers["X-KV-Admission-Test-Snapshot"] = res_task->kv_admission_test_snapshot.dump();
+        }
 
         // optionally return "fail_on_no_slot" error
         if (!req.get_param("fail_on_no_slot").empty()) {
@@ -5853,6 +7307,65 @@ void server_routes::init_routes() {
         return res;
     };
 
+    this->get_slot_operations = [this](const server_http_req &) {
+        auto res = create_response(true);
+        if (params.slot_save_path.empty()) {
+            res->error(json{{"code", 501}, {"message", "slot operation protocol is disabled"}});
+            return res;
+        }
+        if (params.slot_operation_owner.empty() || params.slot_operation_engine_id.empty()) {
+            res->error(json{{"code", 501}, {"message", "slot operation owner or engine ID is not configured"}});
+            return res;
+        }
+        auto capability = ctx_server.slot_operations.capability();
+        capability["state_contract"] = server_state_contract(*meta);
+        capability["b3_restore"] = ctx_server.b3_restore_metrics();
+        res->ok(capability);
+        return res;
+    };
+
+    this->get_slot_operation = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        slot_operation_record op;
+        if (!ctx_server.slot_operations.get(req.get_param("op_id"), op)) {
+            res->error(json{{"code", 404}, {"message", "unknown slot operation"}});
+            return res;
+        }
+        res->ok(op.to_json());
+        return res;
+    };
+
+    this->post_slot_operation_ack = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        try {
+            const json body = json::parse(req.body);
+            const std::string engine_id = body.at("engine_id").get<std::string>();
+            const std::string owner = body.at("owner").get<std::string>();
+            const std::string epoch = body.at("engine_epoch").get<std::string>();
+            const uint64_t seq = body.at("owner_seq").get<uint64_t>();
+            if (seq == 0) {
+                res->error(json{{"code", 400}, {"message", "owner_seq must be positive"}});
+                return res;
+            }
+            if (owner != ctx_server.slot_operations.owner_name() || engine_id != ctx_server.slot_operations.configured_engine_id) {
+                res->error(json{{"code", 409}, {"message", "engine_id or owner does not match this configured endpoint"}});
+                return res;
+            }
+            const auto code = ctx_server.slot_operations.ack(owner, req.get_param("op_id"), epoch, seq);
+            if (code == slot_operation_registry::ack_code::accepted || code == slot_operation_registry::ack_code::repeated || code == slot_operation_registry::ack_code::old_epoch) {
+                res->status = 204;
+                res->data.clear();
+            } else if (code == slot_operation_registry::ack_code::nonterminal) {
+                res->error(json{{"code", 409}, {"message", "operation is not terminal"}});
+            } else {
+                res->error(json{{"code", 404}, {"message", "unknown slot operation"}});
+            }
+        } catch (const std::exception & e) {
+            res->error(json{{"code", 400}, {"message", e.what()}});
+        }
+        return res;
+    };
+
     this->post_slots = [this](const server_http_req & req) {
         auto res = create_response();
         if (params.slot_save_path.empty()) {
@@ -5862,15 +7375,44 @@ void server_routes::init_routes() {
 
         std::string id_slot_str = req.get_param("id_slot");
 
-        int id_slot;
-        try {
-            id_slot = std::stoi(id_slot_str);
-        } catch (const std::exception &) {
+        int id_slot = -1;
+        const char * const end = id_slot_str.data() + id_slot_str.size();
+        const auto [ptr, ec] = std::from_chars(id_slot_str.data(), end, id_slot);
+        if (ec != std::errc() || ptr != end || id_slot < 0) {
             res->error(format_error_response("Invalid slot ID", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
 
         std::string action = req.get_param("action");
+
+        // Preserve the upstream API only when the fenced protocol is not configured.
+        // Once an owner/engine is configured, no untracked writer may bypass its ledger.
+        if (params.slot_operation_engine_id.empty()) {
+            if (action != "save" && action != "restore" && action != "erase") {
+                res->error(format_error_response("Invalid action", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            server_task task(action == "save" ? SERVER_TASK_TYPE_SLOT_SAVE :
+                             action == "restore" ? SERVER_TASK_TYPE_SLOT_RESTORE : SERVER_TASK_TYPE_SLOT_ERASE);
+            task.id = res->rd.get_new_id();
+            task.slot_action.id_slot = id_slot;
+            if (action != "erase") {
+                const json body = json::parse(req.body);
+                const std::string filename = body.at("filename").get<std::string>();
+                if (!fs_validate_filename(filename)) {
+                    res->error(format_error_response("Invalid filename", ERROR_TYPE_INVALID_REQUEST));
+                    return res;
+                }
+                task.slot_action.filename = filename;
+                task.slot_action.filepath = params.slot_save_path + filename;
+            }
+            res->rd.post_task(std::move(task));
+            auto result = res->rd.next(req.should_stop);
+            if (!result) return res;
+            if (result->is_error()) res->error(result->to_json());
+            else res->ok(result->to_json());
+            return res;
+        }
 
         if (action == "save") {
             return handle_slots_save(req, id_slot);
@@ -6078,7 +7620,7 @@ void server_routes::init_routes() {
         std::vector<raw_buffer> files;
         json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
-        SRV_DBG("converted request: %s\n", body.dump().c_str());
+        SRV_DBG("converted request: %s\n", common_log_redact_content(body.dump()).c_str());
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -6114,7 +7656,7 @@ void server_routes::init_routes() {
             req.files,
             files);
         SRV_DBG("%s\n", "Request converted: OpenAI Transcriptions -> OpenAI Chat Completions");
-        SRV_DBG("converted request: %s\n", body.dump().c_str());
+        SRV_DBG("converted request: %s\n", common_log_redact_content(body.dump()).c_str());
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -6377,7 +7919,7 @@ void server_routes::init_routes() {
         std::vector<raw_buffer> files;
         json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
-        SRV_DBG("converted request: %s\n", body.dump().c_str());
+        SRV_DBG("converted request: %s\n", common_log_redact_content(body.dump()).c_str());
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -6500,7 +8042,7 @@ void server_routes::init_routes() {
     this->post_speech_oai = [this](const server_http_req & req) {
         json body = convert_speech_to_tts(parse_tts_body(req));
         SRV_DBG("%s\n", "Request converted: OpenAI Speech -> TTS");
-        SRV_DBG("converted request: %s\n", body.dump().c_str());
+        SRV_DBG("converted request: %s\n", common_log_redact_content(body.dump()).c_str());
         return handle_tts_impl(req, std::move(body));
     };
 
@@ -6670,13 +8212,46 @@ void server_routes::init_routes() {
 
 std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const server_http_req & req, int id_slot) {
     auto res = create_response();
-    const json request_data = json::parse(req.body);
-    std::string filename = request_data.at("filename");
+    json request_data;
+    std::string filename, op_id, engine_epoch, owner, engine_id;
+    uint64_t owner_seq = 0;
+    try {
+        request_data = json::parse(req.body);
+        filename = request_data.at("filename").get<std::string>();
+        op_id = request_data.at("op_id").get<std::string>();
+        owner = request_data.at("owner").get<std::string>();
+        engine_id = request_data.at("engine_id").get<std::string>();
+        engine_epoch = request_data.at("engine_epoch").get<std::string>();
+        owner_seq = request_data.at("owner_seq").get<uint64_t>();
+    } catch (const std::exception & e) {
+        res->error(json{{"code", 400}, {"message", e.what()}});
+        return res;
+    }
+    if (owner != ctx_server.slot_operations.owner_name() || engine_id != ctx_server.slot_operations.configured_engine_id) {
+        res->error(json{{"code", 409}, {"message", "engine_id or owner does not match this configured endpoint"}});
+        return res;
+    }
     if (!fs_validate_filename(filename)) {
         res->error(format_error_response("Invalid filename", ERROR_TYPE_INVALID_REQUEST));
         return res;
     }
     std::string filepath = params.slot_save_path + filename;
+
+    slot_operation_record op;
+    const std::string payload = json{{"action", "save"}, {"slot", id_slot}, {"filename", filename}}.dump();
+    const auto submit = ctx_server.slot_operations.submit(op_id, owner_seq, engine_epoch, engine_id, "save", id_slot, filename, payload, op);
+    if (submit == slot_operation_registry::submit_code::conflict) {
+        res->error(json{{"code", 409}, {"message", "stale sequence, epoch, owner, op_id, or payload conflict"}});
+        return res;
+    }
+    if (submit == slot_operation_registry::submit_code::overloaded) {
+        res->error(json{{"code", 503}, {"message", "slot operation capacity reached; retry after ACK"}});
+        return res;
+    }
+    if (submit == slot_operation_registry::submit_code::exact_retry) {
+        res->ok(op.to_json());
+        return res;
+    }
 
     auto & rd = res->rd;
     {
@@ -6685,6 +8260,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const ser
         task.slot_action.id_slot  = id_slot;
         task.slot_action.filename = filename;
         task.slot_action.filepath = filepath;
+        task.slot_action.operation_id = op_id;
+        task.slot_action.owner_seq = owner_seq;
         rd.post_task(std::move(task));
     }
 
@@ -6695,24 +8272,57 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const ser
         return res;
     }
 
-    if (result->is_error()) {
-        res->error(result->to_json());
+    slot_operation_record final_op;
+    if (!ctx_server.slot_operations.get(op_id, final_op)) {
+        res->error(json{{"code", 500}, {"message", "slot operation result was lost"}});
         return res;
     }
-
-    res->ok(result->to_json());
+    res->ok(final_op.to_json());
     return res;
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const server_http_req & req, int id_slot) {
     auto res = create_response();
-    const json request_data = json::parse(req.body);
-    std::string filename = request_data.at("filename");
+    json request_data;
+    std::string filename, op_id, engine_epoch, owner, engine_id;
+    uint64_t owner_seq = 0;
+    try {
+        request_data = json::parse(req.body);
+        filename = request_data.at("filename").get<std::string>();
+        op_id = request_data.at("op_id").get<std::string>();
+        owner = request_data.at("owner").get<std::string>();
+        engine_id = request_data.at("engine_id").get<std::string>();
+        engine_epoch = request_data.at("engine_epoch").get<std::string>();
+        owner_seq = request_data.at("owner_seq").get<uint64_t>();
+    } catch (const std::exception & e) {
+        res->error(json{{"code", 400}, {"message", e.what()}});
+        return res;
+    }
+    if (owner != ctx_server.slot_operations.owner_name() || engine_id != ctx_server.slot_operations.configured_engine_id) {
+        res->error(json{{"code", 409}, {"message", "engine_id or owner does not match this configured endpoint"}});
+        return res;
+    }
     if (!fs_validate_filename(filename)) {
         res->error(format_error_response("Invalid filename", ERROR_TYPE_INVALID_REQUEST));
         return res;
     }
     std::string filepath = params.slot_save_path + filename;
+
+    slot_operation_record op;
+    const std::string payload = json{{"action", "restore"}, {"slot", id_slot}, {"filename", filename}}.dump();
+    const auto submit = ctx_server.slot_operations.submit(op_id, owner_seq, engine_epoch, engine_id, "restore", id_slot, filename, payload, op);
+    if (submit == slot_operation_registry::submit_code::conflict) {
+        res->error(json{{"code", 409}, {"message", "stale sequence, epoch, owner, op_id, or payload conflict"}});
+        return res;
+    }
+    if (submit == slot_operation_registry::submit_code::overloaded) {
+        res->error(json{{"code", 503}, {"message", "slot operation capacity reached; retry after ACK"}});
+        return res;
+    }
+    if (submit == slot_operation_registry::submit_code::exact_retry) {
+        res->ok(op.to_json());
+        return res;
+    }
 
     auto & rd = res->rd;
     {
@@ -6721,6 +8331,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const 
         task.slot_action.id_slot  = id_slot;
         task.slot_action.filename = filename;
         task.slot_action.filepath = filepath;
+        task.slot_action.operation_id = op_id;
+        task.slot_action.owner_seq = owner_seq;
         rd.post_task(std::move(task));
     }
 
@@ -6731,23 +8343,56 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const 
         return res;
     }
 
-    if (result->is_error()) {
-        res->error(result->to_json());
+    slot_operation_record final_op;
+    if (!ctx_server.slot_operations.get(op_id, final_op)) {
+        res->error(json{{"code", 500}, {"message", "slot operation result was lost"}});
         return res;
     }
-
-    GGML_ASSERT(dynamic_cast<server_task_result_slot_save_load*>(result.get()) != nullptr);
-    res->ok(result->to_json());
+    res->ok(final_op.to_json());
     return res;
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_slots_erase(const server_http_req & req, int id_slot) {
     auto res = create_response();
+    std::string op_id, engine_epoch, owner, engine_id;
+    uint64_t owner_seq = 0;
+    try {
+        const json body = json::parse(req.body);
+        op_id = body.at("op_id").get<std::string>();
+        owner = body.at("owner").get<std::string>();
+        engine_id = body.at("engine_id").get<std::string>();
+        engine_epoch = body.at("engine_epoch").get<std::string>();
+        owner_seq = body.at("owner_seq").get<uint64_t>();
+    } catch (const std::exception & e) {
+        res->error(json{{"code", 400}, {"message", e.what()}});
+        return res;
+    }
+    if (owner != ctx_server.slot_operations.owner_name() || engine_id != ctx_server.slot_operations.configured_engine_id) {
+        res->error(json{{"code", 409}, {"message", "engine_id or owner does not match this configured endpoint"}});
+        return res;
+    }
+    slot_operation_record op;
+    const std::string payload = json{{"action", "erase"}, {"slot", id_slot}}.dump();
+    const auto submit = ctx_server.slot_operations.submit(op_id, owner_seq, engine_epoch, engine_id, "erase", id_slot, "", payload, op);
+    if (submit == slot_operation_registry::submit_code::conflict) {
+        res->error(json{{"code", 409}, {"message", "stale sequence, epoch, owner, op_id, or payload conflict"}});
+        return res;
+    }
+    if (submit == slot_operation_registry::submit_code::overloaded) {
+        res->error(json{{"code", 503}, {"message", "slot operation capacity reached; retry after ACK"}});
+        return res;
+    }
+    if (submit == slot_operation_registry::submit_code::exact_retry) {
+        res->ok(op.to_json());
+        return res;
+    }
     auto & rd = res->rd;
     {
         server_task task(SERVER_TASK_TYPE_SLOT_ERASE);
         task.id = rd.get_new_id();
         task.slot_action.id_slot = id_slot;
+        task.slot_action.operation_id = op_id;
+        task.slot_action.owner_seq = owner_seq;
         rd.post_task(std::move(task));
     }
 
@@ -6758,13 +8403,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_erase(const se
         return res;
     }
 
-    if (result->is_error()) {
-        res->error(result->to_json());
+    slot_operation_record final_op;
+    if (!ctx_server.slot_operations.get(op_id, final_op)) {
+        res->error(json{{"code", 500}, {"message", "slot operation result was lost"}});
         return res;
     }
-
-    GGML_ASSERT(dynamic_cast<server_task_result_slot_erase*>(result.get()) != nullptr);
-    res->ok(result->to_json());
+    res->ok(final_op.to_json());
     return res;
 }
 

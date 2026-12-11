@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-state-layout.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -18,7 +19,9 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
+#include "llama-kv-cells.h"
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -175,6 +178,18 @@ llama_context::llama_context(
 
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
+
+    // Default by model family; recipes can pin the wire contract explicitly.
+    state_seq_version = model.arch == LLM_ARCH_QWEN35 ? LLAMA_STATE_SEQ_VERSION_LAYOUT : LLAMA_STATE_SEQ_VERSION;
+    if (const char * configured = std::getenv("LLAMA_STATE_SEQ_FILE_VERSION")) {
+        if (std::strcmp(configured, "4") == 0) {
+            state_seq_version = LLAMA_STATE_SEQ_VERSION;
+        } else if (std::strcmp(configured, "5") == 0) {
+            state_seq_version = LLAMA_STATE_SEQ_VERSION_LAYOUT;
+        } else {
+            throw std::runtime_error("LLAMA_STATE_SEQ_FILE_VERSION must be 4 or 5");
+        }
+    }
 
     const auto & hparams = model.hparams;
 
@@ -4006,16 +4021,76 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
     return true;
 }
 
+uint32_t llama_context::state_seq_file_version() const {
+    return state_seq_version;
+}
+
+const std::string & llama_context::state_seq_layout_descriptor() const {
+    if (!state_seq_layout_cache_ready) {
+        state_seq_layout_desc_cache = "container=" + std::to_string(state_seq_file_version())
+            + ";schema=" + std::to_string(LLAMA_STATE_SEQ_SCHEMA_REV)
+            + ";arch=" + llm_arch_name(model.arch)
+            + ";kv_unified=" + std::to_string(cparams.kv_unified ? 1 : 0) + ";mem=";
+        if (memory) {
+            memory->state_layout_describe(state_seq_layout_desc_cache);
+        } else {
+            state_seq_layout_desc_cache += "none";
+        }
+        state_seq_layout_hash_cache = llama_state_layout::hash(state_seq_layout_desc_cache);
+        state_seq_layout_id_cache = llama_state_layout::id(state_seq_layout_hash_cache);
+        state_seq_layout_cache_ready = true;
+    }
+    return state_seq_layout_desc_cache;
+}
+
+uint64_t llama_context::state_seq_layout_hash() const {
+    state_seq_layout_descriptor();
+    return state_seq_layout_hash_cache;
+}
+
+const std::string & llama_context::state_seq_layout_id() const {
+    state_seq_layout_descriptor();
+    return state_seq_layout_id_cache;
+}
+
+// Tagged v4 replay files must also fail at the header on unmodified v4 readers.
+// Keep the version word at 4 and use a different magic plus the layout hash
+// (same word layout as v5). Other v4 files and all v5 files stay unchanged.
+static constexpr uint32_t LLAMA_STATE_SEQ_MAGIC_REPLAY = 0x67677372u; // 'ggsr'
+
+static uint32_t state_seq_file_magic(const llama_context & ctx) {
+    return ctx.state_seq_file_version() == LLAMA_STATE_SEQ_VERSION && ctx.get_cparams().rs_replay
+        ? LLAMA_STATE_SEQ_MAGIC_REPLAY : LLAMA_STATE_SEQ_MAGIC;
+}
+
+static bool state_seq_file_has_layout(const llama_context & ctx) {
+    return ctx.state_seq_file_version() == LLAMA_STATE_SEQ_VERSION_LAYOUT ||
+        state_seq_file_magic(ctx) == LLAMA_STATE_SEQ_MAGIC_REPLAY;
+}
+
+static bool state_seq_check_file_kind(llama_context & ctx, uint32_t magic, uint32_t version) {
+    if (version == ctx.state_seq_file_version() && magic == state_seq_file_magic(ctx)) {
+        return true;
+    }
+    ctx.state_seq_restore_error = version == LLAMA_STATE_SEQ_VERSION && version == ctx.state_seq_file_version() &&
+        (magic == LLAMA_STATE_SEQ_MAGIC || magic == LLAMA_STATE_SEQ_MAGIC_REPLAY)
+        ? "state_layout_mismatch" : "state_version_mismatch";
+    return false;
+}
+
 size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
     llama_file file(filepath, "rb");
 
-    // version checks
-    {
-        const uint32_t magic   = file.read_u32();
-        const uint32_t version = file.read_u32();
-
-        if (magic != LLAMA_STATE_SEQ_MAGIC || version != LLAMA_STATE_SEQ_VERSION) {
-            LLAMA_LOG_ERROR("%s: unknown (magic, version) for sequence state file: %08x, %08x\n", __func__, magic, version);
+    const uint32_t magic = file.read_u32();
+    const uint32_t version = file.read_u32();
+    if (!state_seq_check_file_kind(*this, magic, version)) {
+        return 0;
+    }
+    if (state_seq_file_has_layout(*this)) {
+        const uint64_t hi = file.read_u32();
+        const uint64_t lo = file.read_u32();
+        if ((hi << 32 | lo) != state_seq_layout_hash()) {
+            state_seq_restore_error = "state_layout_mismatch";
             return 0;
         }
     }
@@ -4046,15 +4121,17 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 
     // restore the context state
     {
-        const size_t state_size = file.size() - file.tell();
+        const size_t prefix = file.tell();
+        const size_t state_size = file.size() - prefix;
         llama_io_read_file io(&file);
         const size_t nread = state_seq_read_data(io, seq_id, 0);
         if (!nread) {
             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
             return 0;
         }
-        GGML_ASSERT(nread <= state_size);
-        GGML_ASSERT(nread + sizeof(uint32_t) * 3 + sizeof(llama_token) * *n_token_count_out == file.tell());
+        if (nread > state_size || prefix + nread != file.tell()) {
+            return 0;
+        }
     }
 
     return file.tell();
@@ -4063,8 +4140,14 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
     llama_file file(filepath, "wb");
 
-    file.write_u32(LLAMA_STATE_SEQ_MAGIC);
-    file.write_u32(LLAMA_STATE_SEQ_VERSION);
+    file.write_u32(state_seq_file_magic(*this));
+    file.write_u32(state_seq_file_version());
+    const bool has_layout = state_seq_file_has_layout(*this);
+    if (has_layout) {
+        const uint64_t hash = state_seq_layout_hash();
+        file.write_u32(uint32_t(hash >> 32));
+        file.write_u32(uint32_t(hash));
+    }
 
     // save the prompt
     file.write_u32((uint32_t) n_token_count);
@@ -4075,7 +4158,8 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     state_seq_write_data(io, seq_id, 0);
 
     const size_t res = file.tell();
-    GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
+    const size_t words = has_layout ? 5 : 3;
+    GGML_ASSERT(res == sizeof(uint32_t) * words + sizeof(llama_token) * n_token_count + io.n_bytes());
 
     return res;
 }
@@ -5009,6 +5093,34 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     return mem->get_can_shift();
 }
 
+bool llama_memory_get_seq_capacity(llama_memory_t mem, llama_seq_id seq_id, llama_memory_seq_capacity * out) {
+    if (!out) {
+        return false;
+    }
+    *out = {};
+    return mem && mem->get_seq_capacity(seq_id, *out);
+}
+
+bool llama_memory_get_resource_capacity(llama_memory_t mem, llama_seq_id seq_id, llama_memory_resource_capacity * out, size_t out_size) {
+    if (!out) {
+        return false;
+    }
+    if (out_size < sizeof(*out)) {
+        memset(out, 0, out_size);
+        return false;
+    }
+    *out = {};
+    if (!mem) {
+        return false;
+    }
+    llama_memory_resource_capacity result = {};
+    if (!mem->get_resource_capacity(seq_id, result)) {
+        return false;
+    }
+    *out = result;
+    return true;
+}
+
 // llama state API
 
 // Returns the *actual* size of the state.
@@ -5079,6 +5191,22 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     return ctx->state_seq_set_data(seq_id, src, size, flags);
 }
 
+uint32_t llama_state_seq_file_version(const llama_context * ctx) {
+    return ctx ? ctx->state_seq_file_version() : 0;
+}
+
+const char * llama_state_seq_layout_id(const llama_context * ctx) {
+    return ctx && state_seq_file_has_layout(*ctx) ? ctx->state_seq_layout_id().c_str() : "";
+}
+
+const char * llama_state_seq_layout_descriptor(const llama_context * ctx) {
+    return ctx && state_seq_file_has_layout(*ctx) ? ctx->state_seq_layout_descriptor().c_str() : "";
+}
+
+const char * llama_state_seq_restore_error(const llama_context * ctx) {
+    return ctx ? ctx->state_seq_restore_error : "";
+}
+
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {
     ctx->synchronize();
 
@@ -5090,10 +5218,178 @@ size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, lla
     }
 }
 
+// One engine-owned immutable capture, one open file handle. Both passes use the
+// SAME native parser; there is no independent scanner or pathname reopen.
+class llama_io_read_restore_snapshot : public llama_io_read_i {
+    const uint8_t * ptr; size_t remaining,read_bytes=0; uint64_t tensor_bytes=0;
+    bool validating;
+public:
+    llama_io_read_restore_snapshot(const uint8_t * data,size_t size,llama_state_seq_limits * l,bool validation)
+        : llama_io_read_i(l),ptr(data),remaining(size),validating(validation) {}
+    bool validation_only() const override { return validating; }
+    bool destination_precleared() const override { return !validating; }
+    void restore_cells(uint32_t kind,uint32_t stream,uint64_t count) override {
+        // The immutable capture was charged once in the validation pass. The
+        // execution pass cannot change any count, stream or payload byte.
+        if(validating) llama_io_read_i::restore_cells(kind,stream,count);
+    }
+    void read(void * dst,size_t size) override {
+        if(size>remaining) throw std::runtime_error("truncated immutable restore snapshot");
+        if(size) std::memcpy(dst,ptr,size);
+        ptr+=size;remaining-=size;read_bytes+=size;
+    }
+    void read_tensor(ggml_tensor * tensor,size_t offset,size_t size) override {
+        if(size>remaining || size>limits->max_tensor_bytes) {
+            limits->limit_refused=true;throw std::runtime_error("bounded tensor payload refused");
+        }
+        if(!validating) {
+            if(size>std::numeric_limits<uint64_t>::max()-tensor_bytes) throw std::runtime_error("tensor byte overflow");
+            tensor_bytes+=size;
+            if(limits->before_tensor_write && !limits->before_tensor_write(limits->user,tensor_bytes))
+                throw std::runtime_error("injected truncated tensor after replacement");
+            ggml_backend_tensor_set(tensor,ptr,offset,size);
+        }
+        ptr+=size;remaining-=size;read_bytes+=size;
+    }
+    size_t n_bytes() override { return read_bytes; }
+};
+
+uint64_t llama_context::state_restore_file_capacity(llama_seq_id seq) const {
+    if(!memory || seq<0) return 0;
+    llama_memory_resource_capacity raw{};
+    if(!memory->get_resource_capacity(seq,raw)) return 0;
+    uint64_t result=state_restore_tensor_capacity();if(!result) return 0;
+    auto sum=[&](uint64_t a,uint64_t b) {
+        if(a && b>std::numeric_limits<uint64_t>::max()/a) return false;
+        const uint64_t part=a*b;
+        if(part>std::numeric_limits<uint64_t>::max()-result) return false;
+        result+=part;return true;
+    };
+    // Physical tensor buffers bound all payloads. Each single-seq attention
+    // cell carries pos/u32/one seq ID/optional ext; each recurrent cell pos/u32.
+    // Per attention layer: K(12), V(12), optional k_idx flag/type/row(16).
+    if(!sum(5,sizeof(uint32_t)) || !sum(cparams.n_ctx,sizeof(llama_token))) return 0;
+    if(raw.attention_known) {
+        const uint64_t streams=raw.attention_stream_count;
+        if(!streams || !sum(uint64_t(raw.attention_capacity_cells)*streams,
+                sizeof(llama_pos)+sizeof(uint32_t)+sizeof(llama_seq_id)+sizeof(llama_kv_cell_ext)) ||
+                !sum(streams,sizeof(uint32_t)+12+uint64_t(model.hparams.n_layer())*40) || !sum(1,sizeof(uint32_t))) return 0;
+    }
+    if(raw.recurrent_known) {
+        const uint64_t groups=raw.recurrent_rollback_groups;
+        if(!groups || raw.recurrent_capacity_rows%groups ||
+                !sum(raw.recurrent_capacity_rows/groups,sizeof(llama_pos)+sizeof(uint32_t)) ||
+                !sum(1,sizeof(uint32_t)+8+uint64_t(model.hparams.n_layer())*24)) return 0;
+    }
+    return result;
+}
+
+size_t llama_context::state_seq_load_file_bounded(llama_seq_id seq,const char * path,llama_token * tokens,
+        size_t capacity,size_t * count,llama_state_seq_limits * limits) {
+    std::vector<uint8_t> snapshot;
+    try {
+        llama_file file(path,"rb");
+        uint64_t bound=state_restore_file_capacity(seq);
+        if(limits->max_snapshot_bytes) bound=std::min(bound,limits->max_snapshot_bytes);
+        const size_t bytes=file.size();
+        if(!bound || bytes>bound || bytes<3*sizeof(uint32_t)) {
+            limits->limit_refused=true;throw std::runtime_error("snapshot exceeds derived host bound");
+        }
+        snapshot.resize(bytes);file.read_raw(snapshot.data(),bytes);
+        uint32_t header[3];std::memcpy(header,snapshot.data(),sizeof(header));
+        if (!state_seq_check_file_kind(*this, header[0], header[1])) {
+            throw std::runtime_error("invalid bounded snapshot file kind");
+        }
+        size_t token_offset = sizeof(header);
+        uint32_t token_count = header[2];
+        if (state_seq_file_has_layout(*this)) {
+            uint32_t layout[2];
+            if (bytes < sizeof(header) + sizeof(layout)) throw std::runtime_error("short layout header");
+            layout[0] = header[2];
+            std::memcpy(&layout[1], snapshot.data() + sizeof(header), sizeof(uint32_t));
+            std::memcpy(&token_count, snapshot.data() + sizeof(header) + sizeof(uint32_t), sizeof(uint32_t));
+            const auto expected = state_seq_layout_hash();
+            if (layout[0] != uint32_t(expected >> 32) || layout[1] != uint32_t(expected)) {
+                state_seq_restore_error = "state_layout_mismatch";
+                throw std::runtime_error("invalid bounded snapshot layout");
+            }
+            token_offset += sizeof(layout);
+        }
+        if (token_count > capacity || uint64_t(token_count) * sizeof(llama_token) > bytes - token_offset) {
+            throw std::runtime_error("invalid bounded snapshot token count");
+        }
+        const size_t prefix = token_offset + size_t(token_count) * sizeof(llama_token);
+        const size_t payload=bytes-prefix;
+        size_t native_bytes = 0;
+        {
+            llama_io_read_restore_snapshot validation(snapshot.data()+prefix,payload,limits,true);
+            native_bytes = state_seq_read_data(validation,seq,0);
+            if (!native_bytes || native_bytes > payload) throw std::runtime_error("invalid bounded snapshot");
+        }
+        limits->mutation_started=true;++limits->clear_count;
+        if(limits->before_replace) limits->before_replace(limits->user);
+        if(memory && !memory->seq_rm(seq,-1,-1)) throw std::runtime_error("bounded destination replacement refused");
+        {
+            llama_io_read_restore_snapshot execution(snapshot.data()+prefix,payload,limits,false);
+            if(state_seq_read_data(execution,seq,0)!=native_bytes) throw std::runtime_error("bounded snapshot execution mismatch");
+        }
+        // Keep the immutable host capture alive until all tensor writes fence.
+        synchronize();
+        if (token_count) std::memcpy(tokens, snapshot.data() + token_offset, size_t(token_count) * sizeof(llama_token));
+        *count=token_count;return prefix + native_bytes;
+    } catch(const std::exception & err) {
+        LLAMA_LOG_WARN("%s: %s\n", __func__, err.what());
+        if(limits->mutation_started && memory) { ++limits->clear_count;memory->seq_rm(seq,-1,-1); }
+        synchronize(); // before destroying any queued-write source buffer
+        return 0;
+    }
+}
+
+uint64_t llama_state_seq_restore_file_capacity(llama_context * ctx,llama_seq_id seq) {
+    return ctx ? ctx->state_restore_file_capacity(seq) : 0;
+}
+
+uint64_t llama_context::state_restore_tensor_capacity() const {
+    if (!memory) return 0;
+    uint64_t total=0;
+    for (const auto & item:memory->memory_breakdown()) {
+        if (item.second>std::numeric_limits<uint64_t>::max()-total) return 0;
+        total+=item.second;
+    }
+    return total;
+}
+
+uint64_t llama_state_seq_restore_tensor_capacity(llama_context * ctx) {
+    return ctx ? ctx->state_restore_tensor_capacity() : 0;
+}
+
+size_t llama_state_seq_load_file_bounded(llama_context * ctx, const char * filepath, llama_seq_id seq,
+        llama_token * tokens, size_t capacity, size_t * count, llama_state_seq_limits * limits) {
+    if (!ctx || !limits || !limits->consume || seq<0 || !count || (!tokens && capacity)) return 0;
+    limits->clear_count=0; limits->allocation_count=0; limits->fence_count=0;
+    limits->mutation_started=false; limits->limit_refused=false;
+    ctx->synchronize();
+    llama_memory_resource_capacity physical{};
+    if (!llama_memory_get_resource_capacity(llama_get_memory(ctx),seq,&physical,sizeof(physical)) ||
+            !physical.attention_known) {
+        limits->limit_refused=true;
+        ctx->synchronize(); ++limits->fence_count;
+        return 0; // refuse unknown / recurrent-only layout BEFORE the sub-readers (hybrid attention+recurrent is read by the native readers, charged per (kind,stream))
+    }
+    size_t result=0;
+    try { result=ctx->state_seq_load_file_bounded(seq,filepath,tokens,capacity,count,limits); }
+    catch (const std::exception & err) { LLAMA_LOG_ERROR("%s: %s\n",__func__,err.what()); }
+    // Includes failed/truncated reads and all queued tensor writes/cleanup.
+    ctx->synchronize();
+    ++limits->fence_count;
+    return result;
+}
+
 size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, llama_seq_id dest_seq_id, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
     ctx->synchronize();
 
     try {
+        ctx->state_seq_restore_error = "";
         return ctx->state_seq_load_file(dest_seq_id, filepath, tokens_out, n_token_capacity, n_token_count_out);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading sequence state file: %s\n", __func__, err.what());
