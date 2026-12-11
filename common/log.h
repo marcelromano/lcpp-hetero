@@ -2,6 +2,8 @@
 
 #include "ggml.h" // for ggml_log_level
 
+#include <string>
+
 #define LOG_CLR_TO_EOL  "\033[K\r"
 #define LOG_COL_DEFAULT "\033[0m"
 #define LOG_COL_BOLD    "\033[1m"
@@ -44,6 +46,30 @@ int  common_log_get_verbosity_thold(void);
 void common_log_set_verbosity_thold(int verbosity); // not thread-safe
 
 bool common_log_get_jsonl(void);
+
+// --- log content redaction (F-053, t2400) --------------------------------------------------
+// With `-lv 5` the fork used to echo prompt text, decoded tokens, draft candidates and
+// parser input into the log (=> journald: ~26 MB/12 h on the 35B). LLAMA_LOG_NO_CONTENT
+// defaults to ON: helpers below replace such content with "<len=N hash=X>" (short FNV-1a
+// hash, no crypto dependency) so the telemetry stays usable. Set LLAMA_LOG_NO_CONTENT=0
+// (or false/off/no) to get the legacy, content-echoing behaviour back.
+bool        common_log_no_content(void);
+std::string common_log_redact_content(const std::string & content);
+
+// --- log line cap (F-084, t2416) -----------------------------------------------------------
+// Every formatted log entry (all levels) is cut at COMMON_LOG_MAX_LINE_BYTES before it is
+// printed: journald splits larger lines into 48 KiB blocks and the health bridge pays for it in
+// `--since` (t2400 §1, t2393/BUG-2). The tail is replaced by "\xE2\x80\xA6<truncated N bytes>"
+// (N = bytes dropped), so the journal still shows how much was discarded. The cut never splits
+// a UTF-8 sequence. LLAMA_LOG_MAX_LINE_BYTES overrides the cap; 0 disables it (diagnosis).
+#define COMMON_LOG_MAX_LINE_BYTES 8192u
+
+size_t common_log_max_line_bytes(void);
+
+// Cuts `buf` (a NUL-terminated formatted message of `len` bytes) to at most `cap` bytes,
+// appending the truncation marker; returns the new length. `cap == 0` or `len <= cap` is a no-op.
+// Exposed so the CPU test can pin the exact marker/threshold behaviour without a server run.
+size_t common_log_truncate_line(char * buf, size_t len, size_t cap);
 
 void common_log_set_jsonl(bool jsonl); // not thread-safe
 

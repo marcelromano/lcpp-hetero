@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-checkpoint-plan.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -38,15 +39,132 @@ struct llama_memory_buffer {
 
     std::vector<ggml_tensor *> org;
     std::vector<ggml_tensor *> cpy;
+
+    // t2022: layout por dispositivo. Quando o tensor range é dividido (buffer Meta), o espelho é
+    // alocado em buffers *simples*, um por rank, e cada peça vira um par (view no tensor do rank,
+    // destino naquele buffer): `ranks` guarda esses buffers por rank e `org`/`cpy` ficam vazios
+    // (o caminho legado — byte-stream lógico espelhado — não é usado nesse caso).
+    struct rank_store {
+        ggml_context_ptr           ctx;
+        ggml_backend_buffer_ptr    buf;
+        std::vector<ggml_tensor *> org;
+        std::vector<ggml_tensor *> cpy;
+    };
+    std::map<size_t, rank_store> ranks;
+    // ordem plana das peças gravadas (índice do range + peça) e os destinos correspondentes; é o
+    // que o restore casa por índice dentro do mesmo tipo de buffer.
+    std::vector<std::pair<size_t, llama_ckpt_piece>> pieces;
+    std::vector<ggml_tensor *> pieces_cpy;
 };
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
+
+// t2035: marcador de materialização para host memory (offset no byte-stream lógico + bytes).
+struct llama_device_segment {
+    ggml_backend_buffer_type_t buft; // nullptr = metadata
+    size_t offset;
+    size_t size;
+};
+
+// t2011: evento de conclusão de uma cópia de checkpoint no stream de cópia daquele dispositivo.
+struct llama_device_copy_event {
+    ggml_backend_dev_t   dev          = nullptr;
+    ggml_backend_t       copy_backend = nullptr;
+    ggml_backend_event_t event        = nullptr;
+    bool                 pending      = false;
+
+    llama_device_copy_event() = default;
+    llama_device_copy_event(const llama_device_copy_event &) = delete;
+    llama_device_copy_event & operator=(const llama_device_copy_event &) = delete;
+    llama_device_copy_event(llama_device_copy_event && other) noexcept
+        : dev(other.dev), copy_backend(other.copy_backend), event(other.event), pending(other.pending) {
+        other.dev = nullptr;
+        other.copy_backend = nullptr;
+        other.event = nullptr;
+        other.pending = false;
+    }
+    llama_device_copy_event & operator=(llama_device_copy_event && other) noexcept {
+        if (this != &other) {
+            destroy();
+            dev = other.dev;
+            copy_backend = other.copy_backend;
+            event = other.event;
+            pending = other.pending;
+            other.dev = nullptr;
+            other.copy_backend = nullptr;
+            other.event = nullptr;
+            other.pending = false;
+        }
+        return *this;
+    }
+    ~llama_device_copy_event() {
+        destroy();
+    }
+    void wait_host() {
+        if (pending && event) {
+            ggml_backend_event_synchronize(event);
+            pending = false;
+        }
+    }
+    void destroy() {
+        wait_host();
+        if (event) {
+            ggml_backend_event_free(event);
+            event = nullptr;
+        }
+        dev = nullptr;
+        copy_backend = nullptr;
+    }
+};
+
+// t2011/t2022: um checkpoint device ocupando VRAM. `buffers` é o armazenamento; `copy_events`
+// rastreia cópias assíncronas que ainda podem estar em voo (a espera WAR é do contexto que lê).
+struct llama_device_checkpoint : public std::enable_shared_from_this<llama_device_checkpoint> {
+    llama_memory_buffers buffers;
+    std::vector<llama_device_segment>  segments;
+    std::vector<llama_device_copy_event> copy_events;
+    // 0 = espelho lógico (byte-stream em um buffer por tipo), 2 = peças por dispositivo (t2022)
+    int      layout     = 0;
+    uint64_t layout_sig = 0;
+
+    void wait_host() {
+        for (auto & ev : copy_events) {
+            ev.wait_host();
+        }
+    }
+
+    void clear_pending_for(ggml_backend_t copy_backend) {
+        for (auto & ev : copy_events) {
+            if (ev.copy_backend == copy_backend) {
+                ev.pending = false;
+            }
+        }
+    }
+};
+
+// t2696: banco de memória de UM checkpoint de contexto na VRAM (paridade com a produção 8289d29cb,
+// que a t2035 endureceu). Cada snapshot tem os seus próprios tensores de captura e as suas próprias
+// cópias D2D: `mem_storage[seq_id]` continua servindo o caminho `llama_state_seq_device_*_ext` por
+// sequência, e dois checkpoints da mesma sequência não se sobrescrevem.
+struct llama_state_seq_device {
+    std::shared_ptr<llama_device_checkpoint> storage = std::make_shared<llama_device_checkpoint>();
+
+    // contador de leases compartilhado com o contexto: o limite de snapshots vivos por sequência é
+    // aplicado em `state_seq_device_acquire`, e o destrutor devolve a vaga mesmo se o contexto já
+    // tiver morrido (o shared_ptr mantém o mapa vivo).
+    std::shared_ptr<std::map<llama_seq_id, size_t>> leases;
+    llama_seq_id seq_id = -1;
+
+    ~llama_state_seq_device();
+};
 
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
             const llama_model & model,
-                  llama_context_params params);
+                  llama_context_params params,
+                  uint32_t c0_pp_cut = 0,
+                  bool c0_pp_tail = false);
 
     ~llama_context();
 
@@ -59,6 +177,7 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+    void c1_release_seq(llama_seq_id seq);
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -75,6 +194,14 @@ struct llama_context {
     uint32_t n_threads_batch() const;
 
     llama_memory_t get_memory() const;
+
+    // F-055/t2405: identidade do layout do estado sequencial (ver llama-state-layout.h).
+    // Calculada no primeiro uso e estavel pela vida do contexto.
+    const std::string & state_seq_layout_descriptor() const;
+    uint64_t state_seq_layout_hash() const;
+    const std::string & state_seq_layout_id() const;
+    uint32_t state_seq_file_version() const;
+    const char * state_seq_restore_error = "";
 
     // return true if the memory was updated
     bool memory_update(bool optimize);
@@ -163,6 +290,8 @@ struct llama_context {
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
+    int decode_f856_inner(const llama_batch_ext & batch_inp);
+    int f856_calls = 0;
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -178,8 +307,23 @@ struct llama_context {
 
     size_t state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags);
 
-    size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
-    size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
+    size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags, llama_device_checkpoint * device = nullptr, bool async_device = false);
+    size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags, llama_device_checkpoint * device = nullptr);
+
+    // t2011/t2022: esperas WAR de um save assíncrono do checkpoint device. `gpu` ordena a cópia
+    // contra o próximo uso da GPU naquele dispositivo; `host` sincroniza o stream de cópia antes de
+    // qualquer leitura de host memory.
+    void wait_pending_device_ckpt_war_gpu();
+    void wait_pending_device_ckpt_war_host();
+
+    // t2011: segundo stream (backend de cópia) do dispositivo, com o evento de ordenação contra o
+    // backend de compute. nullptr quando `LLAMA_CTX_CKPT_ASYNC_STREAM=0` ou o dispositivo não tem
+    // eventos/cópia assíncrona (o chamador faz a cópia síncrona no backend de compute).
+    ggml_backend_t ensure_device_ckpt_copy_stream(ggml_backend_t compute_backend, ggml_backend_event_t * ready_event_out);
+
+    // t2696: banco próprio para um checkpoint de device; nullptr quando o limite de snapshots vivos
+    // da sequência foi atingido (o chamador cai para a host memory).
+    llama_state_seq_device * state_seq_device_acquire(llama_seq_id seq_id, size_t limit);
 
     bool state_load_file(
             const char * filepath,
@@ -191,6 +335,11 @@ struct llama_context {
             const char * filepath,
      const llama_token * tokens,
                 size_t   n_token_count);
+
+    uint64_t state_restore_tensor_capacity() const;
+    uint64_t state_restore_file_capacity(llama_seq_id seq) const;
+    size_t state_seq_load_file_bounded(llama_seq_id seq, const char * path, llama_token * tokens,
+            size_t capacity, size_t * count, llama_state_seq_limits * limits);
 
     size_t state_seq_load_file(
           llama_seq_id   seq_id,
@@ -292,6 +441,12 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    // t2052: cache of (graph, sched) slots of the context. LLAMA_GRAPH_SLOTS (default 12) is the
+    // number of parked graphs and LLAMA_GRAPH_CACHE_MAX_TOKENS (default 16) the ubatch size above
+    // which a graph is rebuilt in place instead of parked.
+    void gf_cache_clear();
+    void gf_cache_reset_results();
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -331,6 +486,15 @@ private:
     size_t state_write_data(llama_io_write_i & io);
     size_t state_read_data (llama_io_read_i  & io);
 
+    // F-055/t2405: hash do layout gravado no cabecalho de todo blob de estado sequencial
+    uint32_t state_seq_layout_hash_hi() const;
+    uint32_t state_seq_layout_hash_lo() const;
+
+    mutable std::string state_seq_layout_desc_cache;
+    mutable std::string state_seq_layout_id_cache;
+    mutable uint64_t    state_seq_layout_hash_cache = 0;
+    mutable bool        state_seq_layout_cache_ready = false;
+
     size_t state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
     size_t state_seq_read_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
 
@@ -341,6 +505,7 @@ private:
     const llama_model & model;
 
     llama_cparams cparams;
+    uint32_t state_seq_version = LLAMA_STATE_SEQ_VERSION;
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
@@ -457,11 +622,55 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
-    std::array<llm_graph_result_ptr, 2> gf_res_prev;
+    // t2052: active graph result plus cached (graph, sched) slots sharing the scheduler's compute vbuffers.
+    // A slot parked here keeps its own sched alloc state, so a later ubatch with the same topology
+    // (typically decode after a large prefill) is resurrected instead of rebuilt and recaptured.
+    struct gf_cache_slot {
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;
+        uint64_t buf_epoch = 0;
+        uint64_t last_used = 0;
+    };
+    llm_graph_result_ptr gf_res_active;
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    uint64_t active_buf_epoch = 0;
+    uint64_t gf_cache_tick    = 0;
+    int32_t  gf_active_ntok   = 0; // n_tokens of the graph currently active (t2052: cache eligibility)
+    int32_t  n_slot_hits      = 0;
+    int32_t  n_slot_misses    = 0;
+    int32_t  n_cache_skip     = 0; // ubatches above the gf_cache size limit, rebuilt in place (t2052)
+    // t2074: espera do estado h_nextn entregue ao scheduler (LLAMA_STATE_WAIT_ASYNC)
+    ggml_backend_t       pending_state_wait_backend = nullptr;
+    ggml_backend_event_t pending_state_wait_event   = nullptr;
+
+    int32_t  n_pad_applied    = 0; // MTP verify/process ubatches bucket-padded by LLAMA_MTP_BATCH_PAD
+    int32_t  n_pad_fallback   = 0; // padded batch rejected by the allocator/memory context (retried unpadded)
+    std::vector<gf_cache_slot> gf_cache;
+
+    // C1 experimental PP plans: allocators are private, memory remains owned by this context.
+    struct c1_plan {
+        gf_cache_slot graph;
+        std::vector<ggml_backend_event_ptr> done;
+        bool submitted = false;
+        bool reusable = false;
+        int32_t ntok = 0;
+        std::vector<std::pair<llama_seq_id, uint64_t>> epochs;
+    };
+    std::vector<uint64_t> c1_slot_epochs;
+    c1_plan c1_plans[2];
+    gf_cache_slot c1_normal;
+    llm_graph_result * c1_normal_prev = nullptr;
+    int32_t c1_normal_ntok = 0;
+    int c1_active = -1;
+    uint64_t c1_generation = 0;
+    unsigned c1_depth = 0;
+    bool c1_checked = false;
+    bool c1_probe_cpu = false;
+    bool c1_alias_dirty = false;
+    void c1_select_plan(bool prefill);
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
@@ -495,6 +704,24 @@ private:
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+
+    // t2696: leases de checkpoints de device vivos por sequência (limite de VRAM declarado pelo
+    // chamador); compartilhado com os `llama_state_seq_device` para o destrutor poder devolver a vaga
+    std::shared_ptr<std::map<llama_seq_id, size_t>> device_ckpt_leases = std::make_shared<std::map<llama_seq_id, size_t>>();
+
+    // t2011/t2022: stream de cópia por backend de compute (segundo stream do dispositivo) e as
+    // esperas WAR pendentes depois de um save assíncrono do checkpoint device.
+    struct device_ckpt_stream {
+        ggml_backend_t       copy_backend  = nullptr;
+        ggml_backend_event_t compute_ready = nullptr;
+        bool                 has_pending   = false;
+    };
+    struct device_ckpt_war {
+        ggml_backend_t                         compute_backend = nullptr;
+        std::weak_ptr<llama_device_checkpoint> ckpt;
+    };
+    std::map<ggml_backend_t, device_ckpt_stream> device_ckpt_streams;
+    std::vector<device_ckpt_war>                 pending_device_ckpt_war;
 
     bool has_evaluated_once = false;
 

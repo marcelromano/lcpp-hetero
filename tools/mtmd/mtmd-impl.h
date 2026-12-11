@@ -1,12 +1,17 @@
 #pragma once
 
+#include "../../src/log-redact.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
 #include "mtmd.h"
 
 #include <array>
+#include <cctype>
 #include <climits>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstdarg>
 #include <cinttypes>
@@ -1075,6 +1080,10 @@ static void mtmd_log_internal(enum ggml_log_level level, const char * format, ..
 #define LOG_WRN(...) mtmd_log_internal(GGML_LOG_LEVEL_WARN,  __VA_ARGS__)
 #define LOG_ERR(...) mtmd_log_internal(GGML_LOG_LEVEL_ERROR, __VA_ARGS__)
 #define LOG_CNT(...) mtmd_log_internal(GGML_LOG_LEVEL_CONT,  __VA_ARGS__)
+
+inline std::string mtmd_log_redact_content(const std::string & content) {
+    return llama_log_content::redact(content);
+}
 
 //
 // cpp wrappers

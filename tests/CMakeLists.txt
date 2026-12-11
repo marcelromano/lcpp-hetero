@@ -295,7 +295,10 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
+llama_build(test-state-io-check.cpp)
 llama_build(test-fusion.cpp)
+
+llama_build_and_test(test-glue-env.cpp  LABEL behavior  LINK llama)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
 llama_build_and_test(test-jinja.cpp  LABEL behavior)
@@ -372,6 +375,7 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+llama_build(test-fa-maskv.cpp LINK ggml)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
@@ -449,3 +453,15 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+# t2794: teste dirigido de paridade do DSV4_HC_POST (item 1 do brief t2794)
+llama_build(hc-post-parity.cpp LINK ggml)
+
+# t2813: teste dirigido do MUL_MAT_ID multi-coluna (verify do MTP) por tipo x n_tokens
+# t2820: entra no ctest como gate de casco ANTES da janela (label `parity`). `--preset casco`
+# usa as formas do modelo (n_exp=256, k=2048, n=512), n_tokens 1 (plain) e 3 (verify do MTP) e
+# os i-quant que o RCO exercita, incluindo IQ2_XS/IQ2_XXS com imatrix de 1,0. Sem GPU o binario
+# devolve 77 -> o ctest marca SKIP (test host builda sem placa); com GPU, escolhe a placa por
+# `-DMMVQ_MOE_MULTI_DEV=ROCm1` ou pela env homonima (o ctest nao passa argumento).
+llama_build_and_test(mmvq-moe-multi-parity.cpp LINK ggml LABEL parity ARGS --preset casco)
+set_tests_properties(mmvq-moe-multi-parity PROPERTIES SKIP_RETURN_CODE 77)

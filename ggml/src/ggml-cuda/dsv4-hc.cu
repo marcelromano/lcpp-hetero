@@ -145,7 +145,7 @@ static __global__ void dsv4_hc_pre_f32(
     dst[i0*sd0 + it*sd1] = scale * sum;
 }
 
-// gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
+// gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused [SCALE ->] SIGMOID -> SCALE chain of qwen4exp
 template <bool has_comb, bool gated>
 static __global__ void dsv4_hc_post_f32(
         const float * x,
@@ -280,18 +280,10 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             scale);
 }
 
-void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
-        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out) {
+static void dsv4_hc_post_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * post,
+        const ggml_tensor * comb, const bool gated, const float gate_in, const float gate_out) {
     const ggml_tensor * x        = dst->src[0];
     const ggml_tensor * residual = dst->src[1];
-    const ggml_tensor * comb     = dst->src[3];
-
-    // when fused, read the raw post weights from before the SCALE -> SIGMOID -> SCALE chain
-    const bool          gated = gate_scale_in != nullptr;
-    const ggml_tensor * post  = gated ? gate_scale_in->src[0] : dst->src[2];
-
-    const float gate_in  = gated ? ggml_get_op_params_f32(gate_scale_in,  0) : 1.0f;
-    const float gate_out = gated ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
 
     GGML_ASSERT(x->type == GGML_TYPE_F32);
     GGML_ASSERT(residual->type == GGML_TYPE_F32);
@@ -330,4 +322,28 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             nbc0 / sizeof(float), nbc1 / sizeof(float), nbc2 / sizeof(float),
             nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
             gate_in, gate_out);
+}
+
+void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out) {
+    // when fused, read the raw post weights from before the [SCALE ->] SIGMOID -> SCALE chain
+    const bool          gated = gate_scale_out != nullptr;
+    const ggml_tensor * post  = gated
+        ? (gate_scale_in != nullptr ? gate_scale_in->src[0] : gate_scale_out->src[0]->src[0])
+        : dst->src[2];
+    const ggml_tensor * comb  = dst->src[3];
+
+    const float gate_in  = (gated && gate_scale_in != nullptr) ? ggml_get_op_params_f32(gate_scale_in,  0) : 1.0f;
+    const float gate_out = gated ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
+
+    dsv4_hc_post_run(ctx, dst, post, comb, gated, gate_in, gate_out);
+}
+
+// t2788: mesma kernel, com o gate cru e as duas escalas passadas pelo CHAMADOR -- e' assim que o matcher
+// do `qwen4exp` funde SIGMOID(inject) + SCALE(2.0) para dentro do DSV4_HC_POST (o op_params de um UNARY
+// nao e' escala, entao a forma por tensor da assinatura acima so' serve para SCALE -> SIGMOID -> SCALE).
+void ggml_cuda_op_dsv4_hc_post_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_tensor * post_raw, const float gate_in, const float gate_out) {
+    GGML_ASSERT(post_raw != nullptr);
+    dsv4_hc_post_run(ctx, dst, post_raw, dst->src[3], true, gate_in, gate_out);
 }

@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <initializer_list>
+#include "verify-reduce.cuh"
 
 // Kernel config struct - passed by value to CUDA kernel
 struct topk_moe_config {
@@ -16,12 +17,79 @@ struct topk_moe_config {
     float norm_bias;
 };
 
+// Logical warp width of this kernel: always 32 lanes, independent of the physical wave size.
+// The reductions below (and the gfx906 DPP fast path under GGML_EXP_SK_TOPK) are written for a warp of 32
+// lanes; tying the kernel width to the physical wave (64 on gfx9) made them reduce only half of the experts,
+// so on wave64 the fused softmax/argmax returned wrong weights and ids (t2354 §1). A logical warp of 32 also
+// keeps this kernel bit-identical to the pinned AMD production and leaves CUDA (physical 32) unchanged.
+static constexpr int TOPK_MOE_WARP_SIZE = 32;
+
+/// Ballot restricted to the logical warp: with two rows per wave64 the raw ballot spans both rows,
+/// so each row takes its own 32-bit half.
+static __device__ __forceinline__ uint32_t topk_moe_ballot32(const int predicate) {
+    constexpr int physical  = ggml_cuda_get_physical_warp_size();
+    const ggml_cuda_thread_mask_t raw = ggml_cuda_ballot(predicate);
+    const int shift = physical > TOPK_MOE_WARP_SIZE ? (int) (threadIdx.y * TOPK_MOE_WARP_SIZE) % physical : 0;
+    return (uint32_t) (raw >> shift);
+}
+
+#if defined(GGML_EXP_SK_TOPK) && defined(GGML_USE_HIP) && defined(__gfx906__)
+#define GGML_SK_TOPK_DPP
+#define GGML_SK_TOPK_MAX_ROWS 16
+//  (GGML_EXP_SK_TOPK): the reductions of this kernel are chains of ds_bpermute (shfl_xor). With one row per
+// token and 8 sequential argmax rounds, ~50 dependent cross-lane round trips set the kernel time (~15 us per call).
+// DPP (quad_perm, row_half_mirror, row_mirror) + one ds_swizzle (lane ^ 16) reduce each 32-lane logical warp
+// without an address round trip. The order used is a total order (value desc, expert index asc), so the winner
+// (and every output) is bit-identical to the shfl_xor version regardless of the reduction tree.
+template <int ctrl>
+static __device__ __forceinline__ int sk_topk_dpp(const int v) {
+    return __builtin_amdgcn_update_dpp(0, v, ctrl, 0xF, 0xF, false);
+}
+
+static __device__ __forceinline__ bool sk_topk_better(const float v, const int e, const float bv, const int be) {
+    return v > bv || (v == bv && e < be);
+}
+
+template <int ctrl>
+static __device__ __forceinline__ void sk_topk_argmax_step(float & v, int & e) {
+    const float ov = __int_as_float(sk_topk_dpp<ctrl>(__float_as_int(v)));
+    const int   oe = sk_topk_dpp<ctrl>(e);
+    if (sk_topk_better(ov, oe, v, e)) {
+        v = ov;
+        e = oe;
+    }
+}
+
+// all-reduce over the 32 lanes of a logical warp (lanes 0-31 or 32-63 of the wave64)
+static __device__ __forceinline__ void sk_topk_argmax32(float & v, int & e) {
+    sk_topk_argmax_step<0xB1>(v, e);  // quad_perm [1,0,3,2]
+    sk_topk_argmax_step<0x4E>(v, e);  // quad_perm [2,3,0,1]
+    sk_topk_argmax_step<0x141>(v, e); // row_half_mirror
+    sk_topk_argmax_step<0x140>(v, e); // row_mirror
+    const float ov = __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F)); // lane ^ 16
+    const int   oe = __builtin_amdgcn_ds_swizzle(e, 0x401F);
+    if (sk_topk_better(ov, oe, v, e)) {
+        v = ov;
+        e = oe;
+    }
+}
+
+static __device__ __forceinline__ float sk_topk_max32(float x) {
+    x = fmaxf(x, __int_as_float(sk_topk_dpp<0xB1>(__float_as_int(x))));
+    x = fmaxf(x, __int_as_float(sk_topk_dpp<0x4E>(__float_as_int(x))));
+    x = fmaxf(x, __int_as_float(sk_topk_dpp<0x141>(__float_as_int(x))));
+    x = fmaxf(x, __int_as_float(sk_topk_dpp<0x140>(__float_as_int(x))));
+    x = fmaxf(x, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401F)));
+    return x;
+}
+#endif // GGML_EXP_SK_TOPK
+
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
 template <int experts_per_thread, bool use_limit>
 __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const int limit, const int lane) {
     float max_val = -INFINITY;
 
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int warp_size = TOPK_MOE_WARP_SIZE;
 
 #pragma unroll
     for (int i = 0; i < experts_per_thread; i++) {
@@ -32,7 +100,12 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
         }
     }
 
+#ifdef GGML_SK_TOPK_DPP
+    // max is exact in any order; blockDim.y rows share the wave, the reduction stays inside each 32-lane half
+    max_val = sk_topk_max32(max_val);
+#else
     max_val = warp_reduce_max<warp_size>(max_val);
+#endif // GGML_SK_TOPK_DPP
 
     float sum = 0.f;
 
@@ -49,7 +122,7 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
         }
     }
 
-    sum = warp_reduce_sum<warp_size>(sum);
+    sum = warp_reduce_sum_sealed<warp_size>(sum);
 
     const float inv_sum = 1.0f / sum;
 
@@ -65,7 +138,7 @@ __device__ void softmax_warp_inplace(float (&vals)[experts_per_thread], const in
 
 template <int experts_per_thread, bool use_limit>
 __device__ void sigmoid_warp_inplace(float (&vals)[experts_per_thread], const int limit, const int lane) {
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int warp_size = TOPK_MOE_WARP_SIZE;
 #pragma unroll
     for (int i = 0; i < experts_per_thread; i++) {
         const int  idx    = lane + i * warp_size;
@@ -76,7 +149,7 @@ __device__ void sigmoid_warp_inplace(float (&vals)[experts_per_thread], const in
 
 template <int experts_per_thread, bool use_limit>
 __device__ void sqrt_softplus_warp_inplace(float (&vals)[experts_per_thread], const int limit, const int lane) {
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int warp_size = TOPK_MOE_WARP_SIZE;
 #pragma unroll
     for (int i = 0; i < experts_per_thread; i++) {
         const int  idx    = lane + i * warp_size;
@@ -90,7 +163,7 @@ template <int n_experts, int experts_per_thread>
 __device__ void group_mask_warp_inplace(float (&vals)[experts_per_thread], const int n_groups, const int n_group_used, const int lane) {
     const int n_per_group = n_experts / n_groups;
 
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int warp_size = TOPK_MOE_WARP_SIZE;
 
     float score = -INFINITY; // lane g holds the score of group g
     for (int g = 0; g < n_groups; g++) {
@@ -121,7 +194,7 @@ __device__ void group_mask_warp_inplace(float (&vals)[experts_per_thread], const
         const float other = ggml_cuda_shfl(score, g, warp_size);
         rank += other > score || (other == score && g < lane);
     }
-    const auto keep = ggml_cuda_ballot(lane < n_groups && rank < n_group_used);
+    const uint32_t keep = topk_moe_ballot32(lane < n_groups && rank < n_group_used);
 
 #pragma unroll
     for (int i = 0; i < experts_per_thread; i++) {
@@ -153,7 +226,7 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
     It is intended as fusion of softmax->top-k->get_rows pipeline for MoE models
 */
 template <int n_experts, bool has_bias>
-__launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1)
+__launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * TOPK_MOE_WARP_SIZE, 1)
 __global__ void topk_moe_cuda(const float *         logits,
                               float *               weights,
                               int32_t *             ids,
@@ -163,7 +236,7 @@ __global__ void topk_moe_cuda(const float *         logits,
                               const float           clamp_val,
                               const float           scale_val,
                               const topk_moe_config config) {
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int warp_size = TOPK_MOE_WARP_SIZE;
 
 #if defined(GGML_USE_MUSA)
     // MUSA: every warp of a partially filled block must reach the barrier below.
@@ -306,6 +379,12 @@ __global__ void topk_moe_cuda(const float *         logits,
                 }
             }
 
+#ifdef GGML_SK_TOPK_DPP
+            if (n_rows <= GGML_SK_TOPK_MAX_ROWS) {
+                sk_topk_argmax32(max_val, max_expert);
+            } else
+#endif // GGML_SK_TOPK_DPP
+            {
 #pragma unroll
             for (int mask = warp_size / 2; mask > 0; mask /= 2) {
                 const float val    = ggml_cuda_shfl_xor(max_val, mask, warp_size);
@@ -314,6 +393,7 @@ __global__ void topk_moe_cuda(const float *         logits,
                     max_val    = val;
                     max_expert = expert;
                 }
+            }
             }
 
             if ((max_expert & (warp_size - 1)) == threadIdx.x) {
@@ -334,7 +414,7 @@ __global__ void topk_moe_cuda(const float *         logits,
     }
 
     if (config.with_norm) {
-        wt_sum              = warp_reduce_sum<warp_size>(wt_sum);
+        wt_sum              = warp_reduce_sum_sealed<warp_size>(wt_sum);
         wt_sum              = max(wt_sum, clamp_val) + config.norm_bias;
         const float inv_sum = 1.0f / wt_sum;
 
@@ -371,7 +451,7 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
     GGML_ASSERT(!(config.with_norm && config.delayed_softmax) &&
                 "delayed softmax is not supported with weight normalization");
     const int    rows_per_block = TOPK_MOE_ROWS_PER_BLOCK;
-    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    const int warp_size = TOPK_MOE_WARP_SIZE;
     dim3         grid_dims((n_rows + rows_per_block - 1) / rows_per_block, 1, 1);
     dim3         block_dims(warp_size, rows_per_block, 1);
     cudaStream_t stream = ctx.stream();

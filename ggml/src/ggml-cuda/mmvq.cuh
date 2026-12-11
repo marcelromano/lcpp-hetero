@@ -1,5 +1,10 @@
 #include "common.cuh"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Only ordinary CUDA weight allocations (no views or split/staging pointers).
+bool ggml_cuda_mmvq_ring_has_padding(const ggml_tensor * tensor);
+#endif
+
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);

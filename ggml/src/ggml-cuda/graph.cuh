@@ -91,10 +91,11 @@ struct ggml_cuda_concurrent_event {
         join_events.resize(n_streams);
 
         for (size_t i = 0; i < join_events.size(); ++i) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&join_events[i], cudaEventDisableTiming));
+            // t2817: eventos com espera bloqueante quando GGML_CUDA_SCHED_BLOCKING esta' ligada
+            CUDA_CHECK(cudaEventCreateWithFlags(&join_events[i], ggml_cuda_event_flags(cudaEventDisableTiming)));
         }
 
-        CUDA_CHECK(cudaEventCreateWithFlags(&fork_event, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&fork_event, ggml_cuda_event_flags(cudaEventDisableTiming)));
     }
 
     ggml_cuda_concurrent_event(ggml_cuda_concurrent_event && other) noexcept

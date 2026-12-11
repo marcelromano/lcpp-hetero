@@ -134,6 +134,8 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+    bool get_seq_capacity(llama_seq_id seq_id, llama_memory_seq_capacity & out) const override;
+    bool get_resource_capacity(llama_seq_id seq_id, llama_memory_resource_capacity & out) const override;
 
     void clear(bool data) override;
 
@@ -152,6 +154,8 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
+    void state_layout_describe(std::string & out) const override;
+    void state_layout_describe(std::string & out, bool portable_seq) const;
 
     //
     // llama_kv_cache specific API
@@ -272,6 +276,11 @@ public:
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
 private:
+    // The public capacity describes a single attention stream and therefore
+    // refuses SWA caches. A saved sequence is bounded by the physical cells of
+    // the cache that writes it, window or not.
+    bool get_seq_capacity_impl(llama_seq_id seq_id, llama_memory_seq_capacity & out, bool allow_swa) const;
+
     const llama_model & model;
     const llama_hparams & hparams;
 
