@@ -21,6 +21,26 @@ Parte dos kernels foi desenvolvida com auxílio de agentes de IA.
 
 A licença MIT do upstream foi preservada. Consulte [docs/FORK.md](docs/FORK.md) para atribuições, compilação e limitações; aprovação de build não equivale a validação numérica ou de produção da combinação.
 
+## December 2026 source refresh
+
+The engine snapshots were refreshed on 17 December 2026. Each `series/*` ref
+below is one new commit on top of its previous public tip; the internal
+development history is deliberately not published, and no binary is included.
+They describe source trees used by the project's own engines, not a supported
+upstream release.
+
+| Branch | What the source tree tracks | Hardware | Status |
+| --- | --- | --- | --- |
+| `series/hip-35b` | 35B unified-KV build, including the gfx906 quantized-V byte-stride correction | RX 7900 XT (gfx1100) + MI50 (gfx906) | Production lineage |
+| `series/qwen4-hip` | Qwen4 build with half-wave narrow-MoE dispatch and the portable slot-state descriptor | RX 7900 XT + MI50 | Production lineage |
+| `series/qwen4-cuda` | Qwen4 build with the portable slot-state descriptor across KV stream counts | RTX 3090 (sm_86) | Production lineage |
+| `eval/f1052-alavancas-n1` | Separate MTP lookup and hysteresis behind an opt-in flag | RX 7900 XT + MI50 | **Evaluation only**: not promoted to production |
+
+`series/inkling-cuda` and the older `prod/*` branches and tags are unchanged.
+The earlier `eval/c1-*`, `eval/c2-*` and `eval/c3-*` branches also remain as
+they are. Provenance, upstream bases and tree identifiers are in
+[docs/FORK.md](docs/FORK.md).
+
 ---
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)

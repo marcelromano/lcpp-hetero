@@ -218,3 +218,47 @@ Each branch is a curated source snapshot against its upstream base, not a
 mirror of internal commit history. Local build-host references and internal
 experiment notes were removed; no binary is bundled. The older `prod/*`
 branches and tags are not replaced by these refs.
+
+## December 2026 refresh (17 December)
+
+This refresh publishes current engine source trees as one snapshot commit on
+top of each branch's previous public tip. Provenance is named for verification
+only: the private development commits are not part of the published history.
+All production snapshots remain rooted in upstream `7a7142b20f012d06e9a351e3ab0bc9b6553b9475`,
+the same upstream base used by the `series/*` export of 11 December.
+
+| Public branch | Previous public tip | Provenance (private fork) | New snapshot commit | Tree | Scope |
+| --- | --- | --- | --- | --- | --- |
+| `series/hip-35b` | `0f9a4012bf0e39b3679088a05ea8f1514f158dcb` | `60fea1ed109bf609fe6c64adf62b35ea102a6170`, the 35B unified-KV lineage (its ancestor `9e6369c7c64ee17299c9cb51ac126daa77a257d0` plus the gfx906 quantized-V stride correction) | `13b41d3fb647d54f188e0561c60faba988702405` | `040d2cef8e1a29b84468a905864279946b4674e0` | RX 7900 XT + MI50 production source |
+| `series/qwen4-hip` | `c77af798a09d58fec08534e3cc3d1d7950baeb5c` | `e07a7be9f6e35f2f3fa6d9fabbaf2bc35517df85`, the Qwen4 AMD source deployed in the pair's on-demand service | `550dc768fea8a5108a040cdd1e93dbeede984351` | `d128e14c0270ead7abc802d75b480b2488ac2793` | RX 7900 XT + MI50 production source |
+| `series/qwen4-cuda` | `8c019898b74e7b51c57d27f29aaf4e80e91a0b59` | `6531dc137f6af325f75e6286b12aacd082a3830c`, the portable slot-state variant deployed on the RTX 3090 | `68ff7905829d4045c6881532430418dc01d5dcce` | `4f230730c5e728e424c8263adf121ca34636aed5` | RTX 3090 production source |
+| `eval/f1052-alavancas-n1` | `550dc768fea8a5108a040cdd1e93dbeede984351` (the refreshed `series/qwen4-hip`) | `168c90d318202b42093b1295903212dd877fc85e`, an opt-in change that separates MTP lookup from hysteresis | `7c95f5e1dd87d685748e6834238fcd3c1971d453` | `76613b0142cc22776db33a729f4dc699328adbfa` | **Evaluation only**, RX 7900 XT + MI50 |
+
+The annotated tag `prod/35b-t2781` points at the refreshed `series/hip-35b`
+snapshot. It labels the source lineage only: no binary is bundled and no binary
+hash was re-measured by this documentation refresh.
+
+`eval/f1052-alavancas-n1` is published so the experiment can be inspected; it
+was **not promoted to production** because its fidelity comparison was
+inconclusive. It must not be read as a deployed source tree or as a claim about
+the current service. `series/inkling-cuda`, `eval/c1-q8-load32`,
+`eval/c2-moe-halfwave`, `eval/c3-two-rows-b1` and all `prod/*` branches and tags
+are unchanged by this refresh. The earlier `eval/c2-moe-halfwave` branch already
+carries the half-wave dispatch change that is now also present in the refreshed
+`series/qwen4-hip` production snapshot; that branch is not rewritten.
+
+### Publication transformations
+
+The snapshots follow the sanitization rules documented above. Internal-only
+reproduction notes (`scripts/f512-gdn-state-gates.md`,
+`scripts/repro-gdn-sealed-fingerprint.md` and `scripts/repro-gdn-verify.md`)
+are omitted. Line endings are normalized to LF. A small set of comments and
+documentation strings that named internal test hosts or container identifiers
+was rewritten to functional descriptions; no executable statement was changed.
+Internal task labels (`tNNNN`, `F-###`) and build macro names remain, as in the
+existing public refs. No binary, environment file or service unit is included.
+
+No build or GPU measurement was performed as part of this documentation
+refresh. The build and quality gates recorded for the underlying engine
+lineages still apply; source availability here is not validation of a binary
+or of numerical fidelity.
