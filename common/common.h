@@ -667,7 +667,21 @@ struct common_params {
     std::string slot_operation_engine_id;
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
+    // t2761: teto em BYTES dos checkpoints de contexto por slot (0 = desligado, so' a contagem
+    // acima vale, como antes). Com N>0 o engine retem no maximo floor(N / tamanho_de_um_checkpoint)
+    // checkpoints; o tamanho de um checkpoint e' medido no boot (geometria, nao conteudo) e sai no
+    // `/slots` (`ckpt_unit_bytes`, `ckpt_cap`). O menor dos dois tetos vence.
+    int32_t checkpoint_cache_mib = 0;
+    // t2761: quantos checkpoints vao anexados ao save de slot do handoff (v4). -1 = todos (hoje),
+    // 0 = nenhum (o blob deixa de carregar +208 MiB/save no 35B), N>0 = os N mais novos.
+    int32_t slot_save_checkpoints = -1;
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
+    // t2774 (P3): reuso de prefixo entre slots por COMPARTILHAMENTO de celulas no KV unificado.
+    // N = minimo de tokens compartilhaveis para valer a pena; 0 = desligado (kill switch do
+    // default). So entra com `--kv-unified` e sem `ctx_shift`: o deslocamento de posicoes e' por
+    // sequencia e quebraria o compartilhamento. O estado recorrente/SWA na fronteira vem de um
+    // checkpoint de contexto do slot doador (PARTIAL_ONLY).
+    int32_t prefix_share_min = 0;
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise

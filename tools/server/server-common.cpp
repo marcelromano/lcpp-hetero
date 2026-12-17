@@ -942,6 +942,25 @@ void server_tokens::update_hashes() {
     }
 }
 
+// exp24 (t2718 §5, portado na t2761): serialização de leitura das hashes de prefixo (hex, uma por bloco)
+std::vector<std::string> server_tokens::get_prefix_hashes_hex() const {
+    static const char * hexd = "0123456789abcdef";
+
+    std::vector<std::string> out;
+    out.reserve(hashes.size());
+
+    for (const auto & h : hashes) {
+        std::string s(h.size() * 2, '0');
+        for (size_t i = 0; i < h.size(); ++i) {
+            s[2*i + 0] = hexd[(h[i] >> 4) & 0x0f];
+            s[2*i + 1] = hexd[ h[i]       & 0x0f];
+        }
+        out.push_back(std::move(s));
+    }
+
+    return out;
+}
+
 size_t server_tokens::get_common_prefix_lower(const std::vector<prefix_hash> & b_hashes) const {
     const auto & a_hashes = hashes;
 

@@ -438,6 +438,11 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // t2772: capacidade de contexto por slot (em tokens) usada pela reserva dos planos
+        // privados do C1 quando kv_unified esta ligado. 0 = auto: floor(n_ctx/n_seq_max),
+        // arredondado para 256. Sem kv_unified, o valor e' ignorado.
+        uint32_t kv_unified_per_slot;
     };
 
     struct llama_model_tensor_override {

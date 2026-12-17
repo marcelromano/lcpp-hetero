@@ -772,7 +772,17 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
 }
 
 llama_memory_context_ptr llama_kv_cache::init_full() {
-    return std::make_unique<llama_kv_cache_context>(this);
+    return std::make_unique<llama_kv_cache_context>(this, n_kv_reserve_cap);
+}
+
+void llama_kv_cache::set_n_kv_reserve_cap(uint32_t n_kv) {
+    if (n_kv == n_kv_reserve_cap) {
+        return;
+    }
+
+    n_kv_reserve_cap = n_kv;
+
+    LLAMA_LOG_DEBUG("%s: n_kv_reserve_cap = %u (cache size = %u)\n", __func__, n_kv_reserve_cap, get_size());
 }
 
 llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool optimize) {
@@ -3257,8 +3267,10 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : status(status) {}
 
 llama_kv_cache_context::llama_kv_cache_context(
-        llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
-    n_kv = kv->get_size();
+        llama_kv_cache * kv, uint32_t n_kv_cap) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
+    // t2772: um teto declarado (kv_unified_per_slot) manda na reserva; a capacidade real do
+    // stream continua sendo kv->get_size() em runtime
+    n_kv = n_kv_cap > 0 ? std::min(n_kv_cap, kv->get_size()) : kv->get_size();
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;

@@ -3,6 +3,7 @@
 #include "cola-q8.cuh"
 #endif
 #include "mmvq.cuh"
+#include "mmvq-ilrows.h"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -729,7 +730,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
+template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, int ilrows = 0>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
@@ -748,7 +749,7 @@ static __global__ void mul_mat_vec_q(
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
     constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+    constexpr int rows_per_cuda_block = ilrows ? ilrows : calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
@@ -958,14 +959,16 @@ static __global__ void mul_mat_vec_q(
                 }
             }
 
-            tmp[j][i] = i == 0 ? warp_reduce_sum_sealed<warp_size, true>(tmp[j][i]) : warp_reduce_sum_sealed<warp_size>(tmp[j][i]);
+            // Preserve both the writer lane and the reduction variant of the original two-row tile.
+            const int writer = ilrows ? (row0 + i) % 2 : i;
+            tmp[j][i] = writer == 0 ? warp_reduce_sum_sealed<warp_size, true>(tmp[j][i]) : warp_reduce_sum_sealed<warp_size>(tmp[j][i]);
             if constexpr (has_fusion) {
                 if (use_gate) {
                     tmp_gate[j][i] = i == 0 ? warp_reduce_sum_sealed<warp_size, true>(tmp_gate[j][i]) : warp_reduce_sum_sealed<warp_size>(tmp_gate[j][i]);
                 }
             }
 
-            if (threadIdx.x == i && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < stride_col_dst)) {
+            if (threadIdx.x == writer && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < stride_col_dst)) {
                 float result = tmp[j][i];
                 if constexpr (has_fusion) {
                     if constexpr (type == GGML_TYPE_NVFP4) {
@@ -2988,6 +2991,43 @@ static void mul_mat_vec_q_switch_ncols_dst(
             nsamples_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
             cc, padded_tail, stream)) {
         return;
+    }
+    if constexpr (type == GGML_TYPE_IQ3_S) {
+        // Quantized IQ3_S uses q8_1 MMVQ, not floating-point MMVF or MMQ.
+        const bool eligible = cc == 860 && ggml_cuda_highest_compiled_arch(cc) == 860 && warp_size == 32 &&
+            table_id == MMVQ_PARAMETERS_GENERIC && !has_ids && stride_col_dst == nrows_x &&
+            !fusion.gate && !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale &&
+            !fusion.shared_up && !fusion.shared_gate && !fusion.shared_dst;
+        const int rows = mmvq_ilrows_select(mmvq_ilrows_runtime_mode(), type, ncols_dst, nrows_x, eligible);
+        if (rows) {
+            const auto launch = [&](auto cols_tag, auto rows_tag) {
+                constexpr int cols = decltype(cols_tag)::value;
+                constexpr int tile = decltype(rows_tag)::value;
+                const dim3 grid(nrows_x / tile, nchannels_dst, nsamples_dst);
+                const dim3 block(warp_size, calc_nwarps(type, cols, table_id));
+                const auto params = ggml_cuda_kernel_launch_params(grid, block, 0, stream);
+                ggml_cuda_kernel_launch(mul_mat_vec_q<type, cols, false, false, false, tile>, params,
+                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                    channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                    stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+            };
+            const auto launch_cols = [&](auto cols) {
+                if (rows == 1) {
+                    launch(cols, std::integral_constant<int, 1>{});
+                } else {
+                    launch(cols, std::integral_constant<int, 4>{});
+                }
+            };
+            switch (ncols_dst) {
+                case 2: launch_cols(std::integral_constant<int, 2>{}); return;
+                case 3: launch_cols(std::integral_constant<int, 3>{}); return;
+                case 4: launch_cols(std::integral_constant<int, 4>{}); return;
+                case 5: launch_cols(std::integral_constant<int, 5>{}); return;
+                case 6: launch_cols(std::integral_constant<int, 6>{}); return;
+                case 7: launch_cols(std::integral_constant<int, 7>{}); return;
+                case 8: launch_cols(std::integral_constant<int, 8>{}); return;
+            }
+        }
     }
 #endif
 

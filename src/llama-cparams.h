@@ -55,6 +55,9 @@ struct llama_cparams {
     bool no_perf;
     bool op_offload;
     bool kv_unified;
+    // t2772: capacidade por slot (celulas de KV) contra a qual a reserva dos planos privados do
+    // C1 e' feita quando kv_unified esta ligado (0 = sem teto, comportamento de antes)
+    uint32_t kv_unified_per_slot;
     bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()

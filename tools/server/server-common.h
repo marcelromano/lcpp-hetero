@@ -278,6 +278,10 @@ public:
 
     const std::vector<prefix_hash> & get_prefix_hashes() const { return hashes; }
 
+    // exp24 (t2718 §5, portado na t2761): as mesmas hashes encadeadas (uma por bloco de
+    // hash_block_size tokens) em hex, para leitura externa (pool/sonda). Não toca no caminho quente.
+    std::vector<std::string> get_prefix_hashes_hex() const;
+
     // lower bound of get_common_prefix(), b is known only by its prefix hashes
     // the result is less than one block plus one media chunk below the exact value
     size_t get_common_prefix_lower(const std::vector<prefix_hash> & b_hashes) const;
@@ -444,6 +448,10 @@ struct server_slot_stats {
     uint64_t n_prompt_cached    = 0;
     uint64_t n_prompt_processed = 0;
     uint64_t n_gen              = 0;
+
+    // t2774: prompt tokens obtained by SHARING the KV cells of another slot's prefix
+    // (prefix tree, unified KV) instead of re-evaluating them. Part of n_prompt_cached.
+    uint64_t n_prefix_shared    = 0;
 
     // speculative decoding stats
     // note: the per-position breakdown lives in server_slot, it is not needed in a task result

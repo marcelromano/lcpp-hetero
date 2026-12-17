@@ -245,6 +245,12 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_full() {
     return std::make_unique<llama_kv_cache_iswa_context>(this);
 }
 
+void llama_kv_cache_iswa::set_n_kv_reserve_cap(uint32_t n_kv) {
+    // t2772: as duas metades (base e janela) constroem mascara KQ; o teto vale para as duas
+    kv_base->set_n_kv_reserve_cap(n_kv);
+    kv_swa ->set_n_kv_reserve_cap(n_kv);
+}
+
 llama_memory_context_ptr llama_kv_cache_iswa::init_update(llama_context * lctx, bool optimize) {
     return std::make_unique<llama_kv_cache_iswa_context>(this, lctx, optimize);
 }

@@ -126,6 +126,11 @@ struct llama_memory_i {
     // simulate full cache, used for allocating worst-case compute buffers
     virtual llama_memory_context_ptr init_full() = 0;
 
+    // t2772: limita (em celulas) o n_kv que init_full() expoe, para reservar contra a capacidade
+    // por slot em vez da capacidade inteira do stream unificado. 0 = sem teto. Sem efeito nos
+    // modulos de memoria que nao tem cache de atencao (o padrao e' no-op).
+    virtual void set_n_kv_reserve_cap(uint32_t /*n_kv*/) {}
+
     // prepare for any pending memory updates, such as shifts, copies, etc.
     // status == LLAMA_MEMORY_STATUS_NO_UPDATE if there is nothing to update
     virtual llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) = 0;

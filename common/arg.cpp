@@ -1659,6 +1659,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED_PER_SLOT").set_examples({ LLAMA_EXAMPLE_SERVER }));
     add_opt(common_arg(
+        { "--prefix-share" }, "N",
+        "reuse a prompt prefix computed by another slot by SHARING its KV cells (default: 0 = disabled).\n"
+        "N is the minimum number of shared tokens worth the bookkeeping; needs --kv-unified and no context shifting.\n"
+        "the recurrent/SWA state at the fork point is restored from a context checkpoint of the donor slot",
+        [](common_params & params, int value) {
+            params.prefix_share_min = value;
+        }
+    ).set_env("LLAMA_ARG_PREFIX_SHARE").set_examples({ LLAMA_EXAMPLE_SERVER }));
+    add_opt(common_arg(
         {"-n", "--predict", "--n-predict"}, "N",
         string_format(
             ex == LLAMA_EXAMPLE_COMPLETION
@@ -1706,6 +1715,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.n_ctx_checkpoints = value;
         }
     ).set_env("LLAMA_ARG_CTX_CHECKPOINTS").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"-ccmib", "--checkpoint-cache-mib"}, "N",
+        string_format("byte budget for context checkpoints per slot: keep at most "
+            "floor(N / checkpoint MiB) of them (default: %d, 0 = count only, like before)",
+            params.checkpoint_cache_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("checkpoint-cache-mib must be non-negative");
+            }
+            params.checkpoint_cache_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_CACHE_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-save-checkpoints"}, "N",
+        string_format("max number of context checkpoints appended to a slot save "
+            "(default: %d, -1 = all, 0 = none)", params.slot_save_checkpoints),
+        [](common_params & params, int value) {
+            if (value < -1) {
+                throw std::invalid_argument("slot-save-checkpoints must be >= -1");
+            }
+            params.slot_save_checkpoints = value;
+        }
+    ).set_env("LLAMA_ARG_SLOT_SAVE_CHECKPOINTS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-cms", "--checkpoint-min-step"}, "N",
         string_format("minimum spacing between context checkpoints in tokens (default: %d, 0 = no minimum)", params.checkpoint_min_step),

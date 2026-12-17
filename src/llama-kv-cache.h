@@ -131,6 +131,8 @@ public:
 
     llama_memory_context_ptr init_full() override;
 
+    void set_n_kv_reserve_cap(uint32_t n_kv) override;
+
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
@@ -312,6 +314,11 @@ private:
 
     const bool is_indexer = false;
 
+    // t2772: teto (em celulas) do n_kv exposto por init_full() durante a reserva de grafo; 0 = sem
+    // teto (a capacidade do stream). Os planos privados do C1 com KV unificado reservam contra a
+    // capacidade por slot -- sem isso a mascara KQ de 1 sequencia e' dimensionada para n_ctx.
+    uint32_t n_kv_reserve_cap = 0;
+
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;
     uint32_t n_rot_v = 0;
@@ -403,8 +410,10 @@ public:
     llama_kv_cache_context(llama_memory_status status);
 
     // used to create a full-cache context
+    // t2772: n_kv_cap > 0 limita o n_kv do contexto de reserva (a mascara KQ) a n_kv_cap celulas
     llama_kv_cache_context(
-            llama_kv_cache * kv);
+            llama_kv_cache * kv,
+            uint32_t n_kv_cap = 0);
 
     // used to create an update context
     llama_kv_cache_context(

@@ -130,6 +130,11 @@ llama_memory_context_ptr llama_memory_hybrid::init_full() {
     return std::make_unique<llama_memory_hybrid_context>(this);
 }
 
+void llama_memory_hybrid::set_n_kv_reserve_cap(uint32_t n_kv) {
+    // t2772: so' o cache de atencao tem mascara KQ; o estado recorrente nao depende de n_kv
+    mem_attn->set_n_kv_reserve_cap(n_kv);
+}
+
 llama_memory_context_ptr llama_memory_hybrid::init_update(llama_context * lctx, bool optimize) {
     return std::make_unique<llama_memory_hybrid_context>(this, lctx, optimize);
 }

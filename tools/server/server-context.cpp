@@ -1115,6 +1115,40 @@ struct server_slot {
             res["kv_capacity"]["reason"] = "unsupported_or_pending_memory_layout";
         }
 
+        // t2761 + exp24 (t2718 §5): estado de checkpoints/prefixo do slot, so' leitura.
+        //   n_checkpoints, ckpt_pos_max, n_checkpoint_bytes, n_cached_tokens -> sempre (aditivos);
+        //   prefix_hash/prefix_hash_block -> so' com LLAMA_EXP24_PREFIX_HASH=1, porque `prefix_hash`
+        //   e' a chave de capability do pool: publica-lo sempre trocaria o modo do pool sozinho.
+        // O teto/tamanho unitario sao por PLACA, nao por slot: saem no handler do /slots.
+        {
+            int32_t   n_ckpt       = 0;
+            llama_pos ckpt_pos_max = -1;
+            int64_t   ckpt_bytes   = 0;
+            for (const auto & ckpt : prompt.checkpoints) {
+                if (!ckpt) {
+                    continue;
+                }
+                n_ckpt      += 1;
+                ckpt_pos_max = std::max(ckpt_pos_max, ckpt->pos_max);
+                ckpt_bytes  += (int64_t) ckpt->size();
+            }
+            res["n_checkpoints"]         = n_ckpt;
+            res["ckpt_pos_max"]          = ckpt_pos_max;
+            res["n_checkpoint_bytes"]    = ckpt_bytes;
+            res["n_cached_tokens"]       = (int64_t) prompt.tokens.size();
+            res["n_prompt_tokens_cache"] = (int64_t) stats.n_prompt_cached;
+            // t2774: dos tokens cacheados, quantos vieram de COMPARTILHAR as celulas de outro slot
+            res["n_prefix_shared"]       = (int64_t) stats.n_prefix_shared;
+            static const bool exp24_prefix_hash = []() {
+                const char * v = getenv("LLAMA_EXP24_PREFIX_HASH");
+                return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+            }();
+            if (exp24_prefix_hash) {
+                res["prefix_hash"]       = prompt.tokens.get_prefix_hashes_hex();
+                res["prefix_hash_block"] = (int64_t) server_tokens::hash_block_size;
+            }
+        }
+
         const auto & ptask = task ? task : task_prev;
 
         if (ptask) {
@@ -1480,6 +1514,15 @@ private:
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
+
+    // t2761: teto em BYTES dos checkpoints de contexto. `--ctx-checkpoints` continua sendo o teto
+    // em CONTAGEM; com `--checkpoint-cache-mib N` o engine passa a respeitar tambem
+    // n = floor(N / ckpt_MiB). `ckpt_unit_bytes` e' o tamanho REAL de um checkpoint: medido no boot
+    // a partir da geometria do contexto e re-medido a cada captura (`common_prompt_checkpoint::size()`,
+    // que ja conta o snapshot de device). 0 = ainda sem medida -> vale so' a contagem (hoje).
+    // `mutable`: `load_slot_checkpoints()` e' const e tambem atualiza a medida (o blob restaurado
+    // e' a segunda fonte de tamanho). E' cache de observacao, nao estado do contrato.
+    mutable size_t ckpt_unit_bytes = 0;
 
     server_metrics metrics;
 
@@ -2089,6 +2132,31 @@ private:
         if (params_base.n_ctx_checkpoints > 0) {
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
+            // t2761: mede o tamanho de UM checkpoint (geometria do contexto, nao conteudo) para o
+            // teto em bytes valer desde a primeira criacao — inclusive no caso "nao cabe nenhum".
+            // Falha/sem medida => ckpt_unit_bytes fica 0 e o teto em bytes nao aperta nada.
+            if (params_base.checkpoint_cache_mib > 0) {
+                size_t unit = llama_state_seq_get_size_ext(ctx_tgt, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                if (ctx_dft) {
+                    unit += llama_state_seq_get_size_ext(ctx_dft, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                }
+                unit += common_speculative_state_max_size(spec.get());
+                if (unit > 0) {
+                    ckpt_unit_bytes = unit;
+                }
+                const int32_t cap = checkpoint_retention();
+                SRV_INF("context checkpoints: byte budget = %d MiB, one checkpoint = %.3f MiB "
+                        "=> %d per slot (count cap %d, min spacing %d)\n",
+                        params_base.checkpoint_cache_mib, (float) ckpt_unit_bytes / 1024 / 1024,
+                        cap, params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
+                if (cap <= 0) {
+                    SRV_WRN("%s", "context checkpoints disabled: the byte budget does not fit one checkpoint\n");
+                }
+            }
+            if (params_base.slot_save_checkpoints >= 0) {
+                SRV_INF("context checkpoints on slot save: %d%s\n", params_base.slot_save_checkpoints,
+                        params_base.slot_save_checkpoints == 0 ? " (appendix disabled)" : " (newest kept)");
+            }
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
         }
@@ -2287,9 +2355,25 @@ private:
     }
 
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
-    void cache_idle_slots(int32_t id_slot_keep = -1) {
+    //
+    // t2774: com `--prefix-share N` ligado as celulas de um slot ocioso NAO sao liberadas — elas ficam
+    // como doadoras da arvore de prefixos (o checkpoint de mensagem continua sendo gravado no cache de
+    // RAM). Esse e' o preco do compartilhamento: as celulas do slot ocioso seguem na VRAM, e e' o que se
+    // paga para a proxima sessao com o mesmo system prompt nao pagar prefill. `force` ignora a excecao
+    // (o restore do cache de RAM precisa das celulas livres para nao duplicar posicoes).
+    void cache_idle_slots(int32_t id_slot_keep = -1, bool force = false) {
         if (!params_base.cache_idle_slots) {
             return;
+        }
+
+        const bool keep_cells = params_base.prefix_share_min > 0 && !force;
+        if (keep_cells) {
+            static bool noted = false;
+            if (!noted) {
+                noted = true;
+                SRV_INF("idle slots keep their cells as prefix-share donors (--prefix-share %d)\n",
+                        params_base.prefix_share_min);
+            }
         }
 
         for (auto & slot : slots) {
@@ -2301,7 +2385,7 @@ private:
                     prompt_cache->update();
                 }
 
-                if (params_base.kv_unified) {
+                if (params_base.kv_unified && !keep_cells) {
                     // [TAG_IDLE_SLOT_CLEAR]
                     slot.prompt_clear();
                 }
@@ -2325,7 +2409,7 @@ private:
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
             // the cache entry is kept on failure, so free those slots and retry once
             if (params_base.kv_unified && params_base.cache_idle_slots) {
-                cache_idle_slots(slot.id);
+                cache_idle_slots(slot.id, /*force=*/true);
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
@@ -3186,9 +3270,256 @@ private:
     }
 
 
+    // t2761: quantos checkpoints o slot pode reter AGORA.
+    //
+    //   sem --checkpoint-cache-mib (default)  -> so' a contagem de --ctx-checkpoints (hoje)
+    //   com budget e sem medida ainda        -> contagem (o boot mede; se nao mediu, nao aperta)
+    //   com budget e medida                  -> min(contagem, floor(budget_MiB / ckpt_MiB))
+    //
+    // O tamanho de UM checkpoint e' arredondado PARA CIMA em MiB: com 8 MiB de budget e um
+    // checkpoint de 1,5 MiB o resultado e' 5, nao 8 — o teto em bytes nunca e' furado pelo arredondamento.
+    int32_t checkpoint_retention() const {
+        const int32_t cfg = std::max(0, params_base.n_ctx_checkpoints);
+        if (params_base.checkpoint_cache_mib <= 0 || ckpt_unit_bytes == 0) {
+            return cfg;
+        }
+        const int64_t unit_mib  = (int64_t) ((ckpt_unit_bytes + (1u << 20) - 1) >> 20);
+        const int64_t by_bytes  = unit_mib > 0 ? (int64_t) params_base.checkpoint_cache_mib / unit_mib : cfg;
+        return (int32_t) std::max<int64_t>(0, std::min<int64_t>(cfg, by_bytes));
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // t2774 (P3) — arvore de prefixos: compartilhar as celulas de um prefixo ja' computado
+    //
+    // No KV unificado todos os slots vivem no MESMO stream e `seq_cp` no mesmo stream e' so' bitmask
+    // (`cells.seq_add`): o slot novo passa a ser CO-DONO das celulas do doador, sem copia de VRAM.
+    // O que nao se compartilha e' o estado que nao e' KV — recorrente (GDN/SSM) e SWA —, e esse vem do
+    // checkpoint de contexto do doador na fronteira da mensagem (`PARTIAL_ONLY` = exatamente esses
+    // tensores; `state_read` do recorrente/SWA limpa a sequencia de destino antes de escrever).
+    //
+    // Fronteira de MENSAGEM e' o que torna isso correto: o checkpoint do doador e' o estado dele em
+    // `pos_max = n_tokens - 1`; compartilhar as celulas [0, n_tokens) e restaurar esse checkpoint da',
+    // no slot novo, o mesmo estado que o doador tinha naquele ponto — nao o estado vivo do doador, que
+    // esta' no fim do prompt dele. Um bloco de KV qualquer nao serve de fronteira para SSM.
+    // ---------------------------------------------------------------------------------------------
+    struct prefix_share {
+        const server_slot * donor = nullptr;
+        std::shared_ptr<const common_prompt_checkpoint> ckpt;
+        int32_t n_tokens = 0; // tokens do prefixo que pode ser compartilhado
+
+        // diagnostico (vai para o log uma vez por pedido, so' com a flag ligada)
+        int32_t lcp_best   = 0;
+        int32_t n_ckpt_max = 0;
+        const char * why   = "";
+    };
+
+    // `has_mtmd` NAO quer dizer "tem midia": o engine marca o prompt do slot com `has_mtmd = mctx != nullptr`
+    // no load, entao com `--mmproj` carregado TODO prompt de texto conta como mtmd. O que interessa aqui e'
+    // se ha' chunk de midia de verdade (placeholders `LLAMA_TOKEN_NULL`) — sem isso, `get_common_prefix` e
+    // `keep_first` se comportam como texto puro.
+    static bool has_media(const server_tokens & t) {
+        for (size_t i = 0; i < t.size(); ++i) {
+            if (t[i] == LLAMA_TOKEN_NULL) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // por que o compartilhamento esta' indisponivel nesta configuracao (string vazia = disponivel)
+    const char * prefix_share_unavailable() const {
+        if (params_base.prefix_share_min <= 0) {
+            return "--prefix-share is off (kill switch)";
+        }
+        if (!params_base.kv_unified) {
+            // sem unificar, `seq_cp` copia os dados e exige o cache inteiro (GGML_ASSERT is_full)
+            return "--prefix-share needs --kv-unified (shared cells live in one stream)";
+        }
+        if (llama_memory_can_shift(llama_get_memory(ctx_tgt))) {
+            // o deslocamento de posicoes e' por sequencia: moveria so' uma das donas da celula
+            return "--prefix-share is disabled with context shifting";
+        }
+        return "";
+    }
+
+    // o doador com o MAIOR prefixo util para esta tarefa; `donor == nullptr` se nenhum serve
+    // n_past_own: o que este slot ja' consegue reusar sozinho (so' vale a pena se o doador der mais)
+    prefix_share find_prefix_share(const server_slot & slot, const server_tokens & input_tokens, int32_t n_past_own) {
+        prefix_share best;
+
+        const char * why = prefix_share_unavailable();
+        if (*why) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                SRV_WRN("prefix sharing inactive: %s\n", why);
+            }
+            return best;
+        }
+
+        // a media muda as posicoes (M-RoPE) e o checkpoint cobre so' o trecho de texto
+        if (has_media(input_tokens)) {
+            best.why = "the new prompt has media chunks";
+            return best;
+        }
+
+        const int32_t n_min = params_base.prefix_share_min;
+
+        for (const auto & other : slots) {
+            if (&other == &slot) {
+                continue;
+            }
+            if (other.prompt.tokens.empty() || has_media(other.prompt.tokens)) {
+                continue;
+            }
+            if (lora_should_clear_cache(other.prompt.lora, slot.lora)) {
+                continue;
+            }
+
+            const int32_t lcp = (int32_t) other.prompt.tokens.get_common_prefix(input_tokens);
+            if (lcp > best.lcp_best) {
+                best.lcp_best = lcp;
+            }
+            for (const auto & ckpt0 : other.prompt.checkpoints) {
+                if (ckpt0 && ckpt0->n_tokens > best.n_ckpt_max) {
+                    best.n_ckpt_max = (int32_t) ckpt0->n_tokens;
+                }
+            }
+            if (lcp < n_min || lcp <= best.n_tokens) {
+                continue;
+            }
+
+            // o checkpoint MAIS NOVO abaixo do LCP e' a fronteira mais proxima da divergencia
+            for (const auto & ckpt : other.prompt.checkpoints) {
+                if (!ckpt || ckpt->empty() || ckpt->n_tokens <= 0) {
+                    continue;
+                }
+                if (ckpt->n_tokens > lcp || ckpt->n_tokens <= best.n_tokens) {
+                    continue;
+                }
+                if (ckpt->n_tokens > slot.n_ctx) {
+                    continue;
+                }
+
+                best.donor    = &other;
+                best.ckpt     = ckpt;
+                best.n_tokens = (int32_t) ckpt->n_tokens;
+            }
+        }
+
+        if (!best.donor) {
+            if (best.lcp_best > 0) {
+                best.why = "no checkpoint below the LCP in any donor";
+            } else {
+                best.why = "no donor with a common prefix";
+            }
+            return best;
+        }
+
+        // nao compartilhar o prompt inteiro: ao menos 1 token tem de ser avaliado [TAG_PROMPT_LOGITS]
+        if (best.n_tokens >= slot.task->n_tokens()) {
+            best.why = "the donor would cover the whole prompt";
+            best.donor = nullptr;
+            return best;
+        }
+
+        // so' vale se o doador der mais do que o proprio slot ja' tinha
+        if (best.n_tokens <= n_past_own) {
+            best.why = "the slot's own state is at least as good";
+            best.donor = nullptr;
+            return best;
+        }
+
+        return best;
+    }
+
+    bool apply_prefix_share(server_slot & slot, const prefix_share & plan) {
+        const auto & donor = *plan.donor;
+        const int32_t n = plan.n_tokens;
+
+        auto * mem = llama_get_memory(ctx_tgt);
+
+        // o doador precisa ainda segurar [0, n) na propria sequencia (o checkpoint e' so' o estado
+        // recorrente/SWA; as celulas de atencao vem emprestadas dele). `seq_pos_min` do hibrido e' o
+        // MAXIMO entre atencao e recorrente (o estado recorrente guarda so' a posicao da cauda), entao
+        // a prova tem de vir do livro-caixa da atencao: `attention_seq_cells >= n`.
+        {
+            llama_memory_resource_capacity cap = {};
+            const bool known = llama_memory_get_resource_capacity(mem, donor.id, &cap, sizeof(cap));
+            const bool cells_ok = !known ||
+                (cap.attention_known && cap.attention_seq_cells >= (uint32_t) n);
+            if (!cells_ok || llama_memory_seq_pos_max(mem, donor.id) < (llama_pos) (n - 1)) {
+                SLT_WRN(slot, "prefix share: donor slot %d does not hold cells [0, %d) anymore "
+                        "(attention_seq_cells = %u, pos_max = %d)\n",
+                        donor.id, n, cap.attention_seq_cells,
+                        llama_memory_seq_pos_max(mem, donor.id));
+                return false;
+            }
+        }
+
+        const int64_t t_start = ggml_time_us();
+
+        // o estado proprio deste slot (celulas + checkpoints) sai de cena: o prefixo compartilhado o
+        // substitui. Sem isso a sequencia ficaria com duas celulas para a mesma posicao.
+        slot.mem.seq_rm(slot.id, -1, -1);
+        common_speculative_clear_state(spec.get(), slot.id);
+
+        // 1) celulas de atencao: mesmo stream -> co-propriedade (bitmask), sem copia de VRAM
+        slot.mem.seq_cp(donor.id, slot.id, 0, n);
+
+        // 2) estado recorrente/SWA na fronteira: checkpoint do doador (PARTIAL_ONLY)
+        if (!plan.ckpt->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+            !plan.ckpt->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            SLT_WRN(slot, "%s", "prefix share: failed to restore the donor checkpoint, rolling back\n");
+            slot.mem.seq_rm(slot.id, -1, -1);
+            common_speculative_clear_state(spec.get(), slot.id);
+            return false;
+        }
+        common_speculative_set_state(spec.get(), slot.id, plan.ckpt->data_spec);
+
+        // 3) o slot passa a segurar aquele prefixo (mesmos tokens, mesmas posicoes)
+        {
+            server_tokens prefix = donor.prompt.tokens.clone();
+            prefix.keep_first(n);
+            // o prefixo e' so' texto (checado em find_prefix_share): nao propagar o `has_mtmd` do load
+            prefix.has_mtmd = false;
+            slot.prompt.tokens = std::move(prefix);
+        }
+        slot.prompt.lora = donor.prompt.lora;
+
+        // os checkpoints antigos descreviam o estado que acabou de sair; os do doador ficam no doador
+        // (o slot novo cria os seus ao processar a propria cauda)
+        slot.prompt.checkpoints.clear();
+
+        slot.stats.n_prefix_shared = (uint64_t) n;
+
+        SLT_INF(slot,
+                "prefix share: %d tokens shared from slot %d (ckpt n_tokens = %" PRId64
+                ", pos_min = %d, pos_max = %d, %.2f ms)\n",
+                n, donor.id, plan.ckpt->n_tokens, plan.ckpt->pos_min, plan.ckpt->pos_max,
+                (ggml_time_us() - t_start) / 1000.0);
+
+        return true;
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
+
+        // t2761: o teto efetivo pode ser MENOR que a contagem configurada (teto em bytes). Com 0
+        // nenhum checkpoint e' criado — nem para ser logo evicted, que era o unico efeito do caso
+        // "o budget nao cabe um checkpoint".
+        const int32_t retention = checkpoint_retention();
+        if (retention <= 0) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                SLT_WRN(slot, "not creating context checkpoints: retention is 0 (byte budget = %d MiB, "
+                        "one checkpoint = %.3f MiB)\n",
+                        params_base.checkpoint_cache_mib, (float) ckpt_unit_bytes / 1024 / 1024);
+            }
+            return;
+        }
 
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
@@ -3213,7 +3544,7 @@ private:
             ++it;
         }
 
-        while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+        while (slot.prompt.checkpoints.size() >= (size_t) retention) {
             // make room for the new checkpoint, if needed
             const auto & cur = *slot.prompt.checkpoints.front();
 
@@ -3259,7 +3590,7 @@ private:
             }
             return (size_t) value;
         }();
-        const size_t device_slots = std::min(device_limit, (size_t) params_base.n_ctx_checkpoints);
+        const size_t device_slots = std::min(device_limit, (size_t) retention);
         if (device_slots && (llama_model_is_hybrid(model_tgt) || llama_model_is_recurrent(model_tgt))) {
             // deleter explìcito: o tipo completo vive em src/llama-context.h, que o servidor não inclui
             cur.device_tgt.reset(llama_state_seq_device_acquire(ctx_tgt, slot.id, device_slots), &llama_state_seq_device_free);
@@ -3278,9 +3609,13 @@ private:
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
+        // t2761: o tamanho REAL deste checkpoint passa a ser a unidade do teto em bytes (o snapshot
+        // de device, quando ha', entra junto por `size()`). Sai no /slots como `ckpt_unit_bytes`.
+        ckpt_unit_bytes = slot.prompt.checkpoints.back()->size();
+
         SLT_TRC(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
+                (int) slot.prompt.checkpoints.size(), retention, cur.pos_min,
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
     }
 
@@ -3328,6 +3663,22 @@ private:
         if (slot.prompt.checkpoints.empty()) {
             return true;
         }
+
+        // t2761: `--slot-save-checkpoints N` limita o que vai ANEXADO ao blob de slot (handoff v4).
+        // No 35B cada checkpoint custa 69,4 MiB e o save levava os 3 -> +208 MiB por save no tmpfs.
+        //   N < 0  = todos (comportamento de hoje, default)
+        //   N = 0  = nenhum: o blob fica igual ao de antes do suporte a checkpoints (sem apendice)
+        //   N > 0  = os N MAIS NOVOS (a cauda e' a que serve para retomar)
+        const int32_t keep = params_base.slot_save_checkpoints;
+        size_t first = 0;
+        if (keep == 0) {
+            SLT_INF(slot, "%s", "skipping the context checkpoint appendix (--slot-save-checkpoints 0)\n");
+            return true;
+        }
+        if (keep > 0 && (size_t) keep < slot.prompt.checkpoints.size()) {
+            first = slot.prompt.checkpoints.size() - (size_t) keep;
+        }
+
         std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
         if (!ofs) {
             SLT_WRN(slot, "failed to append context checkpoints to '%s'\n", filepath.c_str());
@@ -3335,11 +3686,15 @@ private:
         }
         const uint32_t magic   = SLOT_CKPT_MAGIC;
         const uint32_t version = SLOT_CKPT_VERSION;
-        const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
+        const uint32_t count   = (uint32_t) (slot.prompt.checkpoints.size() - first);
         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
         ckpt_write(ofs, &version, sizeof(version), n_written);
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
+        size_t idx = 0;
         for (const auto & ckpt : slot.prompt.checkpoints) {
+            if (idx++ < first) {
+                continue;
+            }
             const auto & cur = *ckpt;
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
@@ -3422,6 +3777,22 @@ private:
             }
         }
         slot.prompt.checkpoints.assign(checkpoints.begin(), checkpoints.end());
+
+        // t2761: um blob escrito por uma engine com teto em contagem maior pode trazer mais
+        // checkpoints do que o teto efetivo (count x bytes) permite. Mantem os MAIS NOVOS e mede a
+        // unidade real (o blob e' a segunda fonte de tamanho, depois do boot).
+        const int32_t retention = checkpoint_retention();
+        if (retention >= 0 && (int32_t) slot.prompt.checkpoints.size() > retention) {
+            while ((int32_t) slot.prompt.checkpoints.size() > retention) {
+                SLT_WRN(slot, "dropping restored context checkpoint (pos_max = %d) over the retention of %d\n",
+                        slot.prompt.checkpoints.front()->pos_max, retention);
+                slot.prompt.checkpoints.pop_front();
+            }
+        }
+        if (!slot.prompt.checkpoints.empty()) {
+            ckpt_unit_bytes = slot.prompt.checkpoints.back()->size();
+        }
+
         SLT_INF(slot, "restored %zu context checkpoint(s) from '%s'\n", slot.prompt.checkpoints.size(), filepath.c_str());
         return n_read;
     }
@@ -4385,6 +4756,13 @@ private:
 
                         auto data = slot.to_json(slots_debug == 0);
                         data["state_version"] = llama_state_seq_file_version(ctx_tgt);
+                        // t2761: teto efetivo (contagem x bytes) e tamanho real de UM checkpoint,
+                        // por placa. Com o default (--checkpoint-cache-mib 0) `ckpt_cap` e' so' a
+                        // contagem de --ctx-checkpoints e `ckpt_unit_bytes` pode ser 0 (nao medido).
+                        data["ckpt_cap"]              = checkpoint_retention();
+                        data["ckpt_unit_bytes"]       = (int64_t) ckpt_unit_bytes;
+                        data["ckpt_cache_mib"]        = params_base.checkpoint_cache_mib;
+                        data["slot_save_checkpoints"] = params_base.slot_save_checkpoints;
                         if (const char * layout = llama_state_seq_layout_id(ctx_tgt); *layout) {
                             data["state_layout"] = layout;
                         }
@@ -4466,9 +4844,6 @@ private:
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
                     res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
-#ifdef LLAMA_EXP_SLOT_DFT
-                    res->n_bytes_dft = nwrite_dft;
-#endif
                     res->n_checkpoints = slot->prompt.checkpoints.size();
                     res->t_ms     = t_save_ms;
                     slot_operations.finish(task.slot_action.operation_id, "completed", res->to_json());
@@ -4782,9 +5157,6 @@ private:
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
                     res->n_bytes  = nread + nread_ckpt + nread_dft;
-#ifdef LLAMA_EXP_SLOT_DFT
-                    res->n_bytes_dft = nread_dft;
-#endif
                     res->n_checkpoints = slot->prompt.checkpoints.size();
                     res->t_ms     = t_restore_ms;
                     slot_operations.finish(task.slot_action.operation_id, "completed", res->to_json());
@@ -5706,6 +6078,25 @@ private:
                                     }
 
                                     SLT_DBG(slot, "after context reuse, new n_past = %d\n", n_past);
+                                }
+
+                                // t2774 (P3): arvore de prefixos — quando o estado VIVO deste slot nao
+                                // cobre o prompt, outro slot pode ja' ter o prefixo (system prompt
+                                // repetido, bifurcacao de thread). No KV unificado o compartilhamento e'
+                                // so' bitmask: o slot novo passa a ser co-dono das celulas daquele
+                                // prefixo, e o estado que nao e' KV (recorrente/SWA) vem do checkpoint de
+                                // fronteira de mensagem do doador. Kill switch: --prefix-share 0 (default).
+                                if (params_base.prefix_share_min > 0) {
+                                    const auto share = find_prefix_share(slot, input_tokens, n_past);
+                                    SLT_INF(slot, "prefix share probe: own = %d, donor = %d, n = %d, "
+                                            "lcp_best = %d, ckpt_max = %d, why = '%s'\n",
+                                            n_past, share.donor ? share.donor->id : -1, share.n_tokens,
+                                            share.lcp_best, share.n_ckpt_max, share.why);
+                                    if (share.donor) {
+                                        if (apply_prefix_share(slot, share)) {
+                                            n_past = share.n_tokens;
+                                        }
+                                    }
                                 }
                             } else {
                                 // if we don't cache the prompt, we have to remove all previous tokens
@@ -7278,6 +7669,9 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "eos_token",                   meta.eos_token_str },
         { "build_info",                  meta.build_info },
         { "kv_admission",                meta.kv_admission },
+        { "kv_unified_per_slot",         params.kv_unified_per_slot },
+        { "kv_unified",                  params.kv_unified },
+        { "prefix_share_min",            params.prefix_share_min },
         { "state_contract",              server_state_contract(meta) },
         { "is_sleeping",                 is_sleeping },
         { "cors_proxy_enabled",          params.ui_mcp_proxy },
@@ -8147,12 +8541,16 @@ void server_routes::init_routes() {
         auto res = create_response();
         const json body = json::parse(req.body);
         json tokens_response = json::array();
+        // exp24 (t2718 §5, portado na t2761): os IDs ficam fora do `if` para o caminho de leitura
+        // (hashes de prefixo) responder também a `return_ids`.
+        llama_tokens exp24_tokens;
         if (body.count("content") != 0) {
             const bool add_special = json_value(body, "add_special", false);
             const bool parse_special = json_value(body, "parse_special", true);
             const bool with_pieces = json_value(body, "with_pieces", false);
 
             llama_tokens tokens = tokenize_mixed(ctx_server.vocab, body.at("content"), add_special, parse_special);
+            exp24_tokens = tokens;
 
             if (with_pieces) {
                 for (const auto& token : tokens) {
@@ -8180,7 +8578,23 @@ void server_routes::init_routes() {
             }
         }
 
-        res->ok(json{{"tokens", std::move(tokens_response)}});
+        json out = json{{"tokens", std::move(tokens_response)}};
+        if (json_value(body, "return_ids", false)) {
+            // hashes encadeadas por bloco (64 tokens) + contagem exata: leitura para a sonda do pool.
+            // O hash em si é chave de capability e também só sai com LLAMA_EXP24_PREFIX_HASH=1; sem a
+            // env o caminho devolve `n_tokens` (contagem exata, t1393) e nenhum hash.
+            static const bool exp24_prefix_hash = []() {
+                const char * v = getenv("LLAMA_EXP24_PREFIX_HASH");
+                return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+            }();
+            out["n_tokens"] = (int64_t) exp24_tokens.size();
+            if (exp24_prefix_hash) {
+                server_tokens st(exp24_tokens, false);
+                out["prefix_hash"]       = st.get_prefix_hashes_hex();
+                out["prefix_hash_block"] = (int64_t) server_tokens::hash_block_size;
+            }
+        }
+        res->ok(std::move(out));
         return res;
     };
 

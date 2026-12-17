@@ -61,6 +61,8 @@ public:
 
     llama_memory_context_ptr init_full() override;
 
+    void set_n_kv_reserve_cap(uint32_t n_kv) override;
+
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;

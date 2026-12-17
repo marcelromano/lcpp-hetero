@@ -32,9 +32,24 @@ int main(int argc,char **argv) {
     auto mp=llama_model_default_params();mp.n_gpu_layers=0;
     std::unique_ptr<llama_model,decltype(&llama_model_free)> m(llama_model_load_from_file(argv[1],mp),llama_model_free);check(bool(m),"model");
     auto cp=llama_context_default_params();cp.n_ctx=384;cp.n_batch=32;cp.n_ubatch=8;cp.n_seq_max=3;cp.kv_unified=false;
+    // t2761: reprodutor do "C1 private arena reserve failed" do par (HTTP 500 com --kv-unified).
+    // T2761_KV_UNIFIED=1 forca o pool de KV unificado no MESMO fixture qwen35moe; a unica
+    // diferenca para o teste de hoje e o cp.kv_unified.
+    if(const char * kv=getenv("T2761_KV_UNIFIED");kv && *kv && strcmp(kv,"0"))cp.kv_unified=true;
+    // t2761: geometria de producao para o reprodutor (default = a fixture pequena de hoje)
+    if(const char * v=getenv("T2761_NCTX");v && *v)cp.n_ctx=atoi(v);
+    if(const char * v=getenv("T2761_NBATCH");v && *v)cp.n_batch=atoi(v);
+    if(const char * v=getenv("T2761_NUBATCH");v && *v)cp.n_ubatch=atoi(v);
+    if(const char * v=getenv("T2761_SEQMAX");v && *v)cp.n_seq_max=atoi(v);
+    if(const char * v=getenv("T2761_NO_FA");v && *v && strcmp(v,"0"))cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    // t2772: capacidade por slot da reserva dos planos do C1 com KV unificado (0 = auto local,
+    // que no teste e' floor(n_ctx/n_seq_max) = a fatia por slot da producao nao unificada)
+    if(const char * v=getenv("T2761_KV_UNIFIED_PER_SLOT");v && *v)cp.kv_unified_per_slot=(uint32_t)atoi(v);
+    const bool t2761_fast=getenv("T2761_FAST") && strcmp(getenv("T2761_FAST"),"0");
     cp.n_threads=cp.n_threads_batch=1;cp.offload_kqv=false;cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_ENABLED;
     const int vocab=llama_vocab_n_tokens(llama_model_get_vocab(m.get()));
     for(int share:{0,1}) for(int depth:{1,2}) {
+      if(t2761_fast && (share!=0 || depth!=2))continue;   // t2761: so depth=2/share=0
       setenv("LLAMA_C1_SHARE_PRODUCER",share?"1":"0",1);
       unsetenv("LLAMA_C1_PLAN_PROBE");ctxptr ref(llama_init_from_model(m.get(),cp),llama_free);check(bool(ref),"ref");
       setenv("LLAMA_C1_PLAN_PROBE",depth==1?"1":"2",1);ctxptr probe(llama_init_from_model(m.get(),cp),llama_free);check(bool(probe),"probe");

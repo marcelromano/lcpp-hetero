@@ -378,6 +378,8 @@ llama_context::llama_context(
 
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
+    // t2772: capacidade por slot declarada (--kv-unified-per-slot), resolvida abaixo depois do pad de n_ctx
+    cparams.kv_unified_per_slot = params.kv_unified_per_slot;
     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
 
     // the Hy4 flash pools gather their members from a single KV stream
@@ -466,6 +468,36 @@ llama_context::llama_context(
         }
     }
 
+    // t2772: capacidade por slot do KV unificado. Com kv_unified ligado e nada declarado, o
+    // default e' floor(n_ctx/n_seq_max) (256-aligned) -- a mesma politica da producao nao unificada.
+    // E' contra ela que os planos privados do C1 reservam a mascara KQ (t2761 §5: 3,01x com a
+    // capacidade inteira do stream).
+    {
+        const bool declared = cparams.kv_unified_per_slot > 0;
+
+        if (cparams.kv_unified) {
+            uint32_t per_slot = declared ? cparams.kv_unified_per_slot : cparams.n_ctx/cparams.n_seq_max;
+
+            per_slot = std::max(per_slot, 256u);
+            per_slot = GGML_PAD(per_slot, 256);
+
+            if (per_slot > cparams.n_ctx) {
+                LLAMA_LOG_WARN("%s: kv_unified_per_slot = %u > n_ctx = %u - capped to n_ctx\n",
+                        __func__, per_slot, cparams.n_ctx);
+                per_slot = cparams.n_ctx;
+            }
+
+            cparams.kv_unified_per_slot = per_slot;
+
+            LLAMA_LOG_INFO("%s: kv_unified_per_slot = %u (%s)\n", __func__, per_slot,
+                    declared ? "declared" : "auto: floor(n_ctx/n_seq_max)");
+        } else if (declared) {
+            LLAMA_LOG_WARN("%s: kv_unified_per_slot = %u ignored without kv_unified\n",
+                    __func__, cparams.kv_unified_per_slot);
+            cparams.kv_unified_per_slot = 0;
+        }
+    }
+
     LLAMA_LOG_INFO("%s: n_seq_max             = %u\n",   __func__, cparams.n_seq_max);
     LLAMA_LOG_INFO("%s: n_ctx                 = %u\n",   __func__, cparams.n_ctx);
     LLAMA_LOG_INFO("%s: n_ctx_seq             = %u\n",   __func__, cparams.n_ctx_seq);
@@ -474,6 +506,7 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: causal_attn           = %d\n",   __func__, cparams.causal_attn);
     LLAMA_LOG_INFO("%s: flash_attn            = %s\n",   __func__, llama_flash_attn_type_name(params.flash_attn_type));
     LLAMA_LOG_INFO("%s: kv_unified            = %s\n",   __func__, cparams.kv_unified ? "true" : "false");
+    LLAMA_LOG_INFO("%s: kv_unified_per_slot   = %u\n",   __func__, cparams.kv_unified_per_slot);
     LLAMA_LOG_INFO("%s: freq_base             = %.1f\n", __func__, cparams.rope_freq_base);
     LLAMA_LOG_INFO("%s: freq_scale            = %g\n",   __func__, cparams.rope_freq_scale);
     LLAMA_LOG_INFO("%s: n_rs_seq              = %u\n",   __func__, cparams.n_rs_seq);
@@ -834,6 +867,26 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+// t2772: enquanto vivo, limita o n_kv do init_full() do cache de KV (mascara KQ da reserva) a
+// capacidade por slot; restaura 0 na saida, inclusive por excecao
+namespace {
+struct llm_n_kv_reserve_cap_guard {
+    llama_memory_i * mem = nullptr;
+
+    llm_n_kv_reserve_cap_guard(llama_memory_i * mem, uint32_t n_kv) : mem(n_kv ? mem : nullptr) {
+        if (mem) {
+            mem->set_n_kv_reserve_cap(n_kv);
+        }
+    }
+
+    ~llm_n_kv_reserve_cap_guard() {
+        if (mem) {
+            mem->set_n_kv_reserve_cap(0);
+        }
+    }
+};
+} // namespace
+
 void llama_context::sched_reserve() {
     c1_select_plan(false);
     if (!sched_need_reserve) {
@@ -871,6 +924,17 @@ void llama_context::sched_reserve() {
         /*.parallel   =*/ cparams.pipeline_parallel && !c1_depth,
         /*.op_offload =*/ cparams.op_offload,
     });
+
+    // t2772: com C1 + KV unificado, TODO o reserve desta passada (grafo principal e planos
+    // privados) reserva a mascara KQ contra a capacidade por slot. Sem isso o plano de 1 sequencia
+    // (e o principal) dimensionam a mascara para n_ctx -- 1024 x 786432 x 2 B = 1549 MiB por plano
+    // contra 514 MiB, e o 2o plano nao cabe na RX (HTTP 500 "C1 private arena reserve failed").
+    const uint32_t n_kv_reserve_cap = (c1_depth > 0 && cparams.kv_unified) ? cparams.kv_unified_per_slot : 0;
+    if (n_kv_reserve_cap > 0) {
+        LLAMA_LOG_INFO("%s: C1 + kv_unified: reserving against kv_unified_per_slot = %u cells (pool = %u)\n",
+                __func__, n_kv_reserve_cap, cparams.n_ctx);
+    }
+    const llm_n_kv_reserve_cap_guard n_kv_cap_guard(memory.get(), n_kv_reserve_cap);
 
     llama_memory_context_ptr mctx;
     if (memory) {
@@ -974,8 +1038,16 @@ void llama_context::sched_reserve() {
             // init_full() exposes n_seqs KV streams when KV is non-unified.
             // A one-sequence reserve against that mctx is shape-incompatible.
             if (!graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc()) ||
-                (cparams.kv_unified && !graph_reserve(n_tokens, 1, n_outputs_pp, mctx.get(), model.no_alloc())))
-                throw std::runtime_error("C1 private arena reserve failed");
+                (cparams.kv_unified && !graph_reserve(n_tokens, 1, n_outputs_pp, mctx.get(), model.no_alloc()))) {
+                // t2772 (opcao B): recusa explicita no init, com a geometria, em vez de um 500 no
+                // primeiro pedido ("decode() failed: ..."). A causa e' a reserva do plano privado.
+                throw std::runtime_error(format(
+                        "C1 private arena reserve failed (ticket %u/%u): n_ctx = %u, n_seq_max = %u, "
+                        "kv_unified = %d, kv_unified_per_slot = %u, n_tokens = %u -- the private plan of the C1 "
+                        "does not fit; lower --ctx-size or declare a smaller --kv-unified-per-slot (t2772)",
+                        ticket, c1_depth, cparams.n_ctx, cparams.n_seq_max, cparams.kv_unified ? 1 : 0,
+                        cparams.kv_unified_per_slot, n_tokens));
+            }
             for (auto * backend : backend_ptrs)
                 LLAMA_LOG_INFO("C1 arena=%u backend=%s bytes=%zu\n", ticket,
                     ggml_backend_name(backend), ggml_backend_sched_get_buffer_size(sched.get(), backend));
@@ -5761,6 +5833,7 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.kv_unified_per_slot         =*/ 0,
     };
 
     return result;
@@ -6615,6 +6688,8 @@ public:
 
 uint64_t llama_context::state_restore_file_capacity(llama_seq_id seq) const {
     if(!memory || seq<0) return 0;
+    llama_memory_resource_capacity raw{};
+    if(!memory->get_resource_capacity(seq,raw)) return 0;
     uint64_t result=state_restore_tensor_capacity();if(!result) return 0;
     auto sum=[&](uint64_t a,uint64_t b) {
         if(a && b>std::numeric_limits<uint64_t>::max()/a) return false;
@@ -6622,8 +6697,10 @@ uint64_t llama_context::state_restore_file_capacity(llama_seq_id seq) const {
         if(part>std::numeric_limits<uint64_t>::max()-result) return false;
         result+=part;return true;
     };
+    // Physical tensor buffers bound all payloads. Each single-seq attention
+    // cell carries pos/u32/one seq ID/optional ext; each recurrent cell pos/u32.
+    // Per attention layer: K(12), V(12), optional k_idx flag/type/row(16).
     if(!sum(5,sizeof(uint32_t)) || !sum(cparams.n_ctx,sizeof(llama_token))) return 0;
-
     if (const auto * hybrid = dynamic_cast<const llama_memory_hybrid_idx *>(memory.get())) {
         // The Qwen4 MTP context still serializes a hybrid-idx state, but its
         // layer filter leaves the recurrent cache without tensors. Admission
@@ -6653,11 +6730,6 @@ uint64_t llama_context::state_restore_file_capacity(llama_seq_id seq) const {
                sum(model.hparams.n_layer(), 32 + (rec->rs_replay ? 24 : 0)) ? result : 0;
     }
 
-    llama_memory_resource_capacity raw{};
-    if(!memory->get_resource_capacity(seq,raw)) return 0;
-    // Physical tensor buffers bound all payloads. Each single-seq attention
-    // cell carries pos/u32/one seq ID/optional ext; each recurrent cell pos/u32.
-    // Per attention layer: K(12), V(12), optional k_idx flag/type/row(16).
     if(raw.attention_known) {
         const uint64_t streams=raw.attention_stream_count;
         if(!streams || !sum(uint64_t(raw.attention_capacity_cells)*streams,
