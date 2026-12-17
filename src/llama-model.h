@@ -1181,6 +1181,3 @@ const char * llm_type_name(llm_type type);
 // For internal test use
 // TODO: remove
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
-
-// F-856: hash dos pesos por boot (LLAMA_F856_WHASH=1)
-void llama_f856_hash_model(const llama_model & model, const char * tag);

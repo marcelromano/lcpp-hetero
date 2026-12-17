@@ -90,7 +90,7 @@ int main() {
     check("GGML_CUDA_GLUE_COLA=true (não é 1): gates", cola_gates_on(), 0);
     set_env("GGML_CUDA_GLUE_COLA", nullptr);
 
-    // produção test host: GGML_COLA=5 = gates|conv
+    // produção no host CUDA de teste: GGML_COLA=5 = gates|conv
     set_env("GGML_COLA", "5");
     check("GGML_COLA=5: gates", cola_gates_on(), 1);
     check("GGML_COLA=5: ikcs",  ikcs_on(),       1);
@@ -119,7 +119,7 @@ int main() {
     set_env(GATES_SLOTS2, nullptr);
     set_env("GGML_COLA", nullptr);
 
-    // produção test host: A5 conv+L2 (o sucessor portado é o par de L2)
+    // produção no host CUDA de teste: A5 conv+L2 (o sucessor portado é o par de L2)
     check("GGML_CUDA_SSM_CONV_L2 ausente", ggml_glue_env_flag("GGML_CUDA_SSM_CONV_L2"), 0);
     set_env("GGML_CUDA_SSM_CONV_L2", "1");
     check("GGML_CUDA_SSM_CONV_L2=1", ggml_glue_env_flag("GGML_CUDA_SSM_CONV_L2"), 1);

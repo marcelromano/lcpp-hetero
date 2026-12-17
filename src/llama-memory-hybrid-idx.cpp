@@ -1,4 +1,3 @@
-#include <cstdlib>
 #include "llama-memory-hybrid-idx.h"
 
 #include "llama-impl.h"
@@ -182,25 +181,6 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
 }
 
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
-    // f840 (diagnostico do vazamento entre requisicoes): LLAMA_F840_ZERO_KV=1 zera TODAS as memorias
-    // (atencao, recorrente e indexer, com dados) quando uma sequencia e' removida inteira. So' vale
-    // para teste com um unico usuario: apaga as outras sequencias tambem.
-    // mascara: 1 = tudo; 2 = atencao; 4 = recorrente; 8 = indexer (combinaveis)
-    static const int f840_zero = [] {
-        const char * e = getenv("LLAMA_F840_ZERO_KV");
-        return e != nullptr ? (int) strtol(e, nullptr, 0) : 0;
-    }();
-    if (f840_zero && p0 <= 0 && p1 < 0) {
-        const int m = f840_zero == 1 ? 14 : f840_zero;
-        LLAMA_LOG_WARN("f840: seq_rm(%d, %d, %d) -> zero mask %d" "%c", seq_id, p0, p1, m, 10);
-        if (m & 4) { get_mem_recr()->clear(true); } else if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) { return false; }
-        if (mem_idx) {
-            if (m & 8) { mem_idx->clear(true); mem_idx_stale_set(-1, 0); }
-            else { const llama_pos stale = mem_idx_stale_pos(seq_id, p0); mem_idx->seq_rm(seq_id, p0, p1); mem_idx_stale_set(seq_id, stale); }
-        }
-        if (m & 2) { get_mem_attn()->clear(true); return true; }
-        return get_mem_attn()->seq_rm(seq_id, p0, p1);
-    }
     // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
     if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
         return false;

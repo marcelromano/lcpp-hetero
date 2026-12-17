@@ -34,9 +34,6 @@ void ggml_cuda_op_sk_ffn_tail(ggml_backend_cuda_context & ctx, const ggml_tensor
 
 void ggml_cuda_op_sk_rms_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
         const ggml_tensor * silu, const ggml_tensor * mul2);
-
-void ggml_cuda_op_sk_rms_gate_sig(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
-        const ggml_tensor * sig, const ggml_tensor * mul2);
 #endif // GGML_EXP_SK_*
 void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 

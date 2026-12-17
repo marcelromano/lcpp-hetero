@@ -440,8 +440,6 @@ static struct llama_model * llama_model_load_from_file_impl(
         return nullptr;
     }
 
-    llama_f856_hash_model(*model, "load");
-
     return model;
 }
 

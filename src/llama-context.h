@@ -290,8 +290,6 @@ struct llama_context {
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
-    int decode_f856_inner(const llama_batch_ext & batch_inp);
-    int f856_calls = 0;
 
     // compat version
     int encode(const llama_batch & batch_inp);

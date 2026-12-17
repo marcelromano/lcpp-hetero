@@ -1088,8 +1088,7 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 //                (SIGMOID, MUL, ADD, ADD, RMS_NORM, MUL: shared-expert gate + MoE/shexp/residual sum + next norm)
 //   SK_RMS_GATE: x = a                             ; dst = rms(x) * w * silu(b)        (RMS_NORM, MUL, SILU, MUL)
 // __fmul_rn/__fadd_rn pin the rounding of the unfused graph (no FMA contraction of the product into the add).
-//   SK_RMS_GATE_SIG (f840, Qwen4): dst = rms(x) * w * sigmoid(b), b may be a strided 3D view   (RMS_NORM, MUL, SIGMOID, MUL)
-enum sk_rms_mode : int { SK_RMS_ADD = 0, SK_RMS_TAIL = 1, SK_RMS_GATE = 2, SK_RMS_GATE_SIG = 3 };
+enum sk_rms_mode : int { SK_RMS_ADD = 0, SK_RMS_TAIL = 1, SK_RMS_GATE = 2 };
 
 struct sk_rms_args {
     const float * a;
@@ -1100,8 +1099,6 @@ struct sk_rms_args {
     float *       sum;
     float *       dst;
     int64_t       s_a, s_b, s_c, s_g, s_sum, s_dst; // row strides, in floats
-    int64_t       s_b2;  // SK_RMS_GATE_SIG: b stride of dim 2, in floats
-    int           ne1b;  // SK_RMS_GATE_SIG: rows per dim-2 slice of b
     float         eps;
 };
 
@@ -1111,8 +1108,7 @@ static __global__ void sk_rms_kernel(const sk_rms_args args, const int ncols) {
     const int tid = threadIdx.x;
 
     const float * a = args.a + row*args.s_a;
-    const float * b = mode == SK_RMS_GATE_SIG ? args.b + (row % args.ne1b)*args.s_b + (row / args.ne1b)*args.s_b2
-                                              : args.b + row*args.s_b;
+    const float * b = args.b + row*args.s_b;
     [[maybe_unused]] const float * c = nullptr;
     [[maybe_unused]] float sg = 0.0f;
     if constexpr (mode == SK_RMS_TAIL) {
@@ -1134,7 +1130,7 @@ static __global__ void sk_rms_kernel(const sk_rms_args args, const int ncols) {
             } else {
                 v = a[col];
             }
-            if constexpr (mode != SK_RMS_GATE && mode != SK_RMS_GATE_SIG) {
+            if constexpr (mode != SK_RMS_GATE) {
                 args.sum[row*args.s_sum + col] = v;
             }
             tmp += v * v;
@@ -1155,9 +1151,6 @@ static __global__ void sk_rms_kernel(const sk_rms_args args, const int ncols) {
             float o = scale * xv[k] * args.w[col];
             if constexpr (mode == SK_RMS_GATE) {
                 o = o * ggml_cuda_op_silu_single(b[col]);
-            }
-            if constexpr (mode == SK_RMS_GATE_SIG) {
-                o = o * (1.0f / (1.0f + expf(-b[col]))); // same expression as op_sigmoid (unary.cu)
             }
             args.dst[row*args.s_dst + col] = o;
         }
@@ -1252,23 +1245,5 @@ void ggml_cuda_op_sk_rms_gate(ggml_backend_cuda_context & ctx, const ggml_tensor
     args.eps = sk_rms_eps(rms);
 
     sk_rms_launch<SK_RMS_GATE>(args, (int) x->ne[0], (int) (ggml_nelements(x)/x->ne[0]), ctx.stream());
-}
-// f840: RMS_NORM(x) -> MUL(., w) -> UNARY(SIGMOID)(z) -> MUL(norm, sigmoid(z)); x and the output contiguous,
-// z may be a 3D view (nb0 == 4, ne3 == 1). Qwen4's build_norm_gated (sigmoid instead of Qwen3.5's silu).
-void ggml_cuda_op_sk_rms_gate_sig(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
-        const ggml_tensor * sig, const ggml_tensor * mul2) {
-    const ggml_tensor * x = rms->src[0];
-    const ggml_tensor * z = sig->src[0];
-    const ggml_tensor * w = sk_rms_other_src(mul, rms);
-
-    sk_rms_args args = {};
-    args.a    = (const float *) x->data; args.s_a   = x->ne[0];
-    args.b    = (const float *) z->data; args.s_b   = z->nb[1]/sizeof(float);
-    args.s_b2 = z->nb[2]/sizeof(float);  args.ne1b  = (int) z->ne[1];
-    args.w    = (const float *) w->data;
-    args.dst  = (float *) mul2->data;    args.s_dst = mul2->ne[0];
-    args.eps  = sk_rms_eps(rms);
-
-    sk_rms_launch<SK_RMS_GATE_SIG>(args, (int) x->ne[0], (int) (ggml_nelements(x)/x->ne[0]), ctx.stream());
 }
 #endif // GGML_EXP_SK_NORM_FUSE

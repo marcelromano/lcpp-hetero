@@ -30,7 +30,7 @@
 // `--dev ROCm1` na linha de comando. No par os dois devices sao `ROCm0` (RX 7900 XT, gfx1100) e
 // `ROCm1` (MI50, gfx906) — o caminho do fork so' existe no gfx906.
 //
-// Uso direto (no test host, dentro do diretorio do artefato):
+// Uso direto (no host AMD de teste, dentro do diretorio do artefato):
 //   ./mmvq-moe-multi-parity --dev ROCm1 --preset full --dump /tmp/t2820/out/parity/base
 //   GGML_MMVQ_GCN2=0 ./mmvq-moe-multi-parity --dev ROCm1 --preset full --dump .../nofork  # A/B no MESMO binario
 //
@@ -408,7 +408,7 @@ int main(int argc, char ** argv) {
     }
     if (!dev) {
         // Sem GPU: SKIP explicito (rc 77 + SKIP_RETURN_CODE no ctest). Nao e' verde falso nem falha:
-        // a maquina de build (test host) nao tem placa e o gate de casco roda la'.
+        // a maquina de build (o host de build) não tem placa e o gate de casco roda la'.
         printf("TEST_VERDICT SKIP motivo=sem-device-gpu dev=%s preset=%s\n",
                dev_name.empty() ? "<1o GPU>" : dev_name.c_str(), preset_name.c_str());
         return 77;

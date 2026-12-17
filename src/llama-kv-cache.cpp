@@ -1,4 +1,3 @@
-#include <cstdlib>
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
@@ -457,47 +456,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
         auto & head  = v_heads[seq_to_stream[seq_id]];
 
-        // f840: LLAMA_KV_ZERO_FREED=1 zera K (e V nao transposto) das celulas que esta remocao libera.
-        // No Qwen4 (QSA/indexer) celulas livres de uma requisicao anterior ainda entram na conta da
-        // seguinte (t: mesma requisicao, saida diferente conforme o historico do slot); zerar as
-        // celulas liberadas devolve a saida de um cache limpo.
-        // 1 = K e V, 2 = so' K, 3 = so' V
-        static const int zero_freed = [] {
-            const char * e = getenv("LLAMA_KV_ZERO_FREED");
-            return e != nullptr ? atoi(e) : 0;
-        }();
-        std::vector<uint32_t> freed;
-        if (zero_freed) {
-            for (uint32_t i = 0; i < cells.size(); ++i) {
-                if (!cells.is_empty(i) && cells.seq_has(i, seq_id) && cells.pos_in(i, p0, p1)) {
-                    freed.push_back(i);
-                }
-            }
-        }
-
         const uint32_t new_head = cells.seq_rm(seq_id, p0, p1);
-
-        if (zero_freed && !freed.empty()) {
-            const uint32_t s = seq_to_stream[seq_id];
-            for (const auto & layer : layers) {
-                ggml_tensor * ts[2] = { zero_freed == 3 ? nullptr : layer.k_stream[s],
-                                        (v_trans || zero_freed == 2) ? nullptr : layer.v_stream[s] };
-                for (ggml_tensor * t : ts) {
-                    if (t == nullptr) {
-                        continue;
-                    }
-                    const size_t row = t->nb[1];
-                    size_t r = 0;
-                    while (r < freed.size()) {
-                        if (!cells.is_empty(freed[r])) { ++r; continue; }
-                        size_t e = r + 1;
-                        while (e < freed.size() && freed[e] == freed[e - 1] + 1 && cells.is_empty(freed[e])) { ++e; }
-                        ggml_backend_tensor_memset(t, 0, (size_t) freed[r]*row, (size_t) (e - r)*row);
-                        r = e;
-                    }
-                }
-            }
-        }
 
         // If we freed up a slot, set head to it so searching can start there.
         if (new_head != cells.size() && new_head < head) {

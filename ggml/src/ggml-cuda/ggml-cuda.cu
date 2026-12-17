@@ -379,13 +379,6 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
     } else {
         err = cudaMalloc(ptr, size);
     }
-    // F-856 (diagnostico): GGML_F856_FILL=<byte> preenche toda alocacao NOVA de VRAM, para expor
-    // leitura de memoria nao inicializada (conteudo herdado do processo anterior).
-    static const int f856_fill = [] { const char * e = getenv("GGML_F856_FILL"); return e && *e ? (int) strtol(e, nullptr, 0) : -1; }();
-    if (err == cudaSuccess && f856_fill >= 0 && size > 0) {
-        CUDA_CHECK(cudaMemset(*ptr, f856_fill & 0xFF, size));
-        CUDA_CHECK(cudaDeviceSynchronize());
-    }
     return err;
 }
 
@@ -1056,14 +1049,11 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
     }
     last_graph_use_time = time_now;
 
-    // F-856: GGML_CUDA_GRAPH_NO_EVICT=1 desliga a varredura por tempo (diagnostico da bimodalidade por boot).
-    static const bool f856_no_evict = [] { const char * e = getenv("GGML_CUDA_GRAPH_NO_EVICT"); return e && atoi(e) != 0; }();
     // Sweep every 5s during active use, evicting graphs unused for at least 10s.
-    if (!f856_no_evict && time_now >= next_graph_eviction_time) {
+    if (time_now >= next_graph_eviction_time) {
         next_graph_eviction_time = time_now + 5'000'000;
         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
             if (it->first != first_node_ptr && time_now - it->second->last_used_time >= 10'000'000) {
-                if (getenv("LLAMA_F856_TRACE")) { fprintf(stderr, "F856 EVICT dev=%d key=%p\n", device, it->first); }
                 it = cuda_graphs.erase(it);
             } else {
                 ++it;
@@ -3445,9 +3435,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
-    // F-856: GGML_F856_NO_UID_REUSE=1 forca a checagem de propriedades mesmo com uid igual
-    static const bool f856_no_uid = [] { const char * e = getenv("GGML_F856_NO_UID_REUSE"); return e && atoi(e) != 0; }();
-    if (!f856_no_uid && cgraph->uid != 0 &&
+    if (cgraph->uid != 0 &&
         cgraph->uid == graph->uid) {
         if (ggml_cuda_graph_debug_enabled()) {
             GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
@@ -3533,19 +3521,6 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
     GGML_UNUSED(device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
-    // F-856: no HIP (ROCm 7.2.4, par RX 7900 XT + MI50) o hipGraphExecUpdate devolve sucesso mas deixa, em
-    // parte dos processos, parametros velhos no exec do graph da cabeca (verify de 4 saidas): ~22 % dos boots
-    // caem numa cadeia alternativa (34f7c0cc, MTP acc 73). Re-instanciar e' exato (14/14 boots c86eb532,
-    // decode igual). Default no HIP: re-instanciar; GGML_HIP_GRAPH_EXEC_UPDATE=1 volta ao update.
-#if defined(GGML_USE_HIP)
-    static const bool hip_exec_update = [] { const char * e = getenv("GGML_HIP_GRAPH_EXEC_UPDATE"); return e && atoi(e) != 0; }();
-    if (!hip_exec_update) {
-        CUDA_CHECK(cudaGraphExecDestroy(instance));
-        instance.handle = nullptr;
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
-        return;
-    }
-#endif // defined(GGML_USE_HIP)
 #if CUDART_VERSION >= 12000
     cudaGraphExecUpdateResultInfo result_info;
     cudaError_t stat = cudaGraphExecUpdate(instance, cuda_graph, &result_info);
@@ -3871,11 +3846,6 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
         }
     }
 
-    // F-856: GGML_F856_GRAPH_OFF_DEV=<n> desliga os graphs so no device n (bisseccao por placa)
-    static const int f856_off_dev = [] { const char * e = getenv("GGML_F856_GRAPH_OFF_DEV"); return e && *e ? atoi(e) : -1; }();
-    if (f856_off_dev == cuda_ctx->device) {
-        return false;
-    }
     return graph->is_enabled();
 }
 #endif // USE_CUDA_GRAPH
@@ -3892,23 +3862,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 #ifdef USE_CUDA_GRAPH
     graph_key = ggml_cuda_graph_get_key(cgraph);
 
-    const bool f856_dev_on = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+    ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    // F-856: GGML_F856_GRAPH_OUT=1 desliga o graph so nos cgraphs com result_output; =2 so nos sem ele
-    static const int f856_out = [] { const char * e = getenv("GGML_F856_GRAPH_OUT"); return e ? atoi(e) : 0; }();
-    bool f856_out_on = true;
-    if (f856_out != 0) {
-        bool has_out = false;
-        for (int i = 0; i < cgraph->n_nodes && !has_out; ++i) { has_out = strcmp(cgraph->nodes[i]->name, "result_output") == 0; }
-        f856_out_on = f856_out == 1 ? !has_out : has_out;
-        static int f856_dump = 0;
-        if (has_out && f856_dump < 2 && getenv("LLAMA_F856_TRACE")) {
-            ++f856_dump;
-            for (int i = 0; i < cgraph->n_nodes; ++i) { fprintf(stderr, "F856 OUTNODE dev=%d %d %s %s ne=%lld,%lld\n", cuda_ctx->device, i, ggml_op_desc(cgraph->nodes[i]), cgraph->nodes[i]->name, (long long) cgraph->nodes[i]->ne[0], (long long) cgraph->nodes[i]->ne[1]); }
-        }
-    }
-    if (f856_dev_on && f856_out_on && graph->is_enabled()) {
+    if (graph->is_enabled()) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);

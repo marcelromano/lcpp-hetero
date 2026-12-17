@@ -674,7 +674,6 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
-    llama_f856_hash_model(model, "ctxfree");
 
     // t2011: o stream de cópia do checkpoint device é do contexto, não do checkpoint
     for (auto & [compute_backend, entry] : device_ckpt_streams) {
@@ -2584,38 +2583,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-static uint64_t f856_hash(const void * p, size_t n) {
-    uint64_t h = 1469598103934665603ULL ^ n;
-    const uint8_t * b = (const uint8_t *) p;
-    for (size_t i = 0; i < n; ++i) { h = (h ^ b[i]) * 0x100000001b3ULL; }
-    return h;
-}
-
-// F-856: LLAMA_F856_TRACE=N registra, nas N primeiras chamadas de decode de cada contexto, o hash
-// dos logits extraidos e das linhas h_nextn (alvo), para achar a 1a divergencia entre boots.
 int llama_context::decode(const llama_batch_ext & batch_inp) {
-    static const int f856_n = [] { const char * e = getenv("LLAMA_F856_TRACE"); return e ? atoi(e) : 0; }();
-    const int ret = decode_f856_inner(batch_inp);
-    if (f856_n > 0 && f856_calls < f856_n) {
-        const int call = f856_calls++;
-        synchronize();
-        const int64_t n_vocab = model.vocab.n_tokens();
-        uint64_t hl = 0, hh = 0;
-        if (logits.data && n_outputs > 0) {
-            hl = f856_hash(logits.data, (size_t) n_outputs * n_vocab * sizeof(float));
-        }
-        if (h_nextn_dev) {
-            std::vector<float> rows((size_t) h_nextn_dev->ne[0] * std::min<int64_t>(h_nextn_dev->ne[1], 640));
-            ggml_backend_tensor_get(h_nextn_dev, rows.data(), 0, rows.size() * sizeof(float));
-            hh = f856_hash(rows.data(), rows.size() * sizeof(float));
-        }
-        fprintf(stderr, "F856 T type=%d call=%d ret=%d n_out=%u logits=%016llx h_nextn=%016llx\n",
-                (int) cparams.ctx_type, call, ret, n_outputs, (unsigned long long) hl, (unsigned long long) hh);
-    }
-    return ret;
-}
-
-int llama_context::decode_f856_inner(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2698,50 +2666,22 @@ int llama_context::decode_f856_inner(const llama_batch_ext & batch_inp) {
     llama_pos    pad_pos_start = 0;
     std::unique_ptr<llama_batch_ext> batch_padded;
 
-    const bool is_mtp_draft_pad =
-        mtp_pad_enabled &&
+    if (mtp_pad_enabled &&
         cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
         cparams.causal_attn &&
         !output_all &&
         !has_embd_row &&
         (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) &&
         cparams.embeddings_layer_inp.empty() &&
-        !batch_inp.tokens.empty();
-
-    const bool tgt_verify_pad_enabled = []() {
-        const char * env = getenv("LLAMA_TGT_VERIFY_PAD");
-        return !env || !*env || std::strcmp(env, "0") != 0;
-    }();
-    const bool is_tgt_verify_pad =
-        tgt_verify_pad_enabled &&
-        cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
-        cparams.embeddings_nextn &&
-        cparams.n_rs_seq >= 4 &&
-        !cparams.pipeline_parallel &&
-        cparams.causal_attn &&
-        !output_all &&
-        !has_embd_row &&
-        !has_state_row &&
-        cparams.embeddings_layer_inp.empty() &&
-        sampling.samplers.empty() &&
-        !batch_inp.tokens.empty() &&
-        batch_inp.tokens.size() < 4;
-
-    if (is_mtp_draft_pad || is_tgt_verify_pad) {
+        !batch_inp.tokens.empty()) {
         const uint32_t n_orig = (uint32_t) batch_inp.tokens.size();
         const uint32_t max_ub = std::min(cparams.n_ubatch, cparams.n_batch);
         static constexpr uint32_t k_buckets[] = { 4, 8, 16, 32, 64, 128, 256, 512 };
         uint32_t n_pad = 0;
-        if (is_tgt_verify_pad) {
-            if (max_ub >= 4) {
-                n_pad = 4;
-            }
-        } else {
-            for (uint32_t b : k_buckets) {
-                if (b >= n_orig && b <= max_ub) {
-                    n_pad = b;
-                    break;
-                }
+        for (uint32_t b : k_buckets) {
+            if (b >= n_orig && b <= max_ub) {
+                n_pad = b;
+                break;
             }
         }
 
@@ -2750,11 +2690,11 @@ int llama_context::decode_f856_inner(const llama_batch_ext & batch_inp) {
                         tok0.id != LLAMA_TOKEN_NULL && !tok0.has_embd;
         if (eligible) {
             for (const auto & t : batch_inp.tokens) {
-                if ((!is_tgt_verify_pad && t.output) || t.has_embd || t.id == LLAMA_TOKEN_NULL || t.seq_ids.size() != 1) {
+                if (t.output || t.has_embd || t.id == LLAMA_TOKEN_NULL || t.seq_ids.size() != 1) {
                     eligible = false;
                     break;
                 }
-                if (*t.seq_ids.begin() != *tok0.seq_ids.begin()) {
+                if (!cparams.kv_unified && *t.seq_ids.begin() != *tok0.seq_ids.begin()) {
                     eligible = false;
                     break;
                 }
@@ -2783,7 +2723,7 @@ int llama_context::decode_f856_inner(const llama_batch_ext & batch_inp) {
                 const uint32_t n_add   = n_pad - n_orig;
                 for (uint32_t k = 0; k < n_add; ++k) {
                     llama_batch_ext::token ptok = tok0;
-                    ptok.output = is_tgt_verify_pad ? true : false;
+                    ptok.output = false;
                     ptok.seq_ids.clear();
                     ptok.seq_ids.insert(pad_seq_id);
                     const llama_pos ppos = pad_pos_start + (llama_pos) k;

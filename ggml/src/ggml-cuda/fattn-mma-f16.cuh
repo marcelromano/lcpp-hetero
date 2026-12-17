@@ -554,7 +554,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr int DKQp = GGML_PAD(DKQ, 16);
     constexpr int DVp  = GGML_PAD(DV, 16);
 
-    constexpr bool fattn_vmask_guard = true; // f847
     constexpr bool swz = ggml_cuda_fattn_mma_get_swizzled(DKQ, DV, ncols);
     constexpr int stride_tile_K = swz ? nbatch_K2 : nbatch_K2 + 4;
     constexpr int stride_tile_V = V_is_K_view ? stride_tile_K : (swz ? nbatch_V2 : nbatch_V2 + 4);
@@ -954,26 +953,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     cp_async_wait_all();
                 }
                 __syncthreads();
-#if defined(AMD_WMMA_AVAILABLE)
-                // f847: a KV row whose mask is -inf for every query of the tile must not reach VKQ. On RDNA3 the
-                // f16 WMMA (P x V) still let the V of such rows (freed cells) perturb the result (~1e-5), which
-                // made the greedy output depend on the previous request. Zero those V rows in SRAM.
-                if (mask_h && !V_is_K_view && fattn_vmask_guard) {
-                    for (int i = threadIdx.y*warp_size + threadIdx.x; i < nbatch_fa; i += nwarps*warp_size) {
-                        bool dead = true;
-#pragma unroll
-                        for (int j = 0; j < ncols1; ++j) {
-                            dead = dead && __half2float(tile_mask[j*(nbatch_fa + 8) + i]) == -INFINITY;
-                        }
-                        if (dead) {
-                            for (int k = 0; k < stride_tile_V; ++k) {
-                                tile_V[i*stride_tile_V + k] = make_half2(0.0f, 0.0f);
-                            }
-                        }
-                    }
-                    __syncthreads();
-                }
-#endif // defined(AMD_WMMA_AVAILABLE)
             }
         }
         const int tile_V_offset_i = !V_is_K_view || i0_stop > 2*nbatch_K2 ? 0 : i0_start/2;
@@ -1246,7 +1225,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
     static_assert(nwarps * (cols_per_warp/ncols2) % ncols1 == 0, "bad nwarps");
 
-    constexpr bool fattn_vmask_guard = true; // f847
     constexpr bool swz = ggml_cuda_fattn_mma_get_swizzled(DKQ, DV, ncols);
     constexpr int stride_tile_Q = DKQp/2 + 4;
     constexpr int stride_tile_K = swz ? nbatch_K2 : nbatch_K2 + 4;

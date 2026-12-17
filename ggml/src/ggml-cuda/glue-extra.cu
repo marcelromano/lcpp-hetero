@@ -1,6 +1,4 @@
 #include "glue-extra.cuh"
-#include <atomic>
-#include <cstdlib>
 #include "binbcast.cuh"
 #include "fusion.cuh"
 #include "ggml-backend-impl.h"
@@ -730,96 +728,8 @@ static int ggml_cuda_try_sk_fuse(ggml_backend_cuda_context * cuda_ctx, const ggm
                 ggml_cuda_op_sk_rms_gate(*cuda_ctx, rms, mul, silu, mul2);
                 return 3;
             }
-#if defined(GGML_EXP_SK_RMS_GATE_SIG)
-            // f840: the same chain with SIGMOID (Qwen4 GDN output gate); z is a strided view of the projection.
-            static const bool sig_on = [] {
-                const char * e = getenv("GGML_SK_RMS_GATE_SIG");
-                return e == nullptr || std::atoi(e) != 0;
-            }();
-            if (sig_on && w && ggml_get_unary_op(silu) == GGML_UNARY_OP_SIGMOID && mul2->src[0] != mul2->src[1] &&
-                ((mul2->src[0] == mul && mul2->src[1] == silu) || (mul2->src[1] == mul && mul2->src[0] == silu)) &&
-                x->ne[2] * x->ne[3] <= GGML_EXP_SK_MAX_TOKENS && x->ne[0] >= 2 && x->ne[0] <= 4096 &&
-                ggml_cuda_sk_like(x, x) && ggml_cuda_sk_like(rms, x) && ggml_cuda_sk_like(mul, x) &&
-                ggml_cuda_sk_like(mul2, x) && ggml_are_same_shape(silu, x) &&
-                z->type == GGML_TYPE_F32 && ggml_are_same_shape(z, x) && z->ne[3] == 1 &&
-                z->nb[0] == sizeof(float) && z->nb[1] % sizeof(float) == 0 && z->nb[2] % sizeof(float) == 0 &&
-                ggml_cuda_sk_weight(w, x->ne[0]) &&
-                ggml_cuda_sk_disjoint(mul2, w) && ggml_cuda_sk_alias_ok(mul2, x) && ggml_cuda_sk_disjoint(mul2, z)) {
-                static std::atomic<int64_t> n_sig{0};
-                const int64_t n = n_sig.fetch_add(1);
-                if ((n & (n - 1)) == 0 && n <= 4096) { // 0,1,2,4,...: proof the path engages, bounded log
-                    GGML_LOG_INFO("f840: sk_rms_gate_sig #%lld ne=[%lld,%lld,%lld] z.nb=[%zu,%zu]\n", (long long) n,
-                        (long long) x->ne[0], (long long) x->ne[1], (long long) x->ne[2], z->nb[1], z->nb[2]);
-                }
-                ggml_cuda_op_sk_rms_gate_sig(*cuda_ctx, rms, mul, silu, mul2);
-                return 3;
-            }
-#endif // GGML_EXP_SK_RMS_GATE_SIG
         }
     }
-#if defined(GGML_EXP_SK_RMS_GATE_SIG)
-    // f840: in Qwen4 the gate is a fresh VIEW of the qkvz projection, so the DFS order puts it between the
-    // norm and the sigmoid: RMS_NORM, MUL, VIEW(z), UNARY(SIGMOID), MUL.
-    if (node->op == GGML_OP_RMS_NORM && i + 5 <= cgraph->n_nodes) {
-        static const bool dbg = getenv("GGML_SK_DEBUG") != nullptr;
-        static std::atomic<int> ndbg{0};
-        if (dbg && ndbg.fetch_add(1) < 400) {
-            const ggml_tensor * x = node->src[0];
-            GGML_LOG_WARN("f840dbg i=%d ops=%s,%s,%s,%s,%s x.ne=[%lld,%lld,%lld,%lld] x.cont=%d x.op=%s n3src0=%s%c", i,
-                ggml_op_desc(cgraph->nodes[i]), ggml_op_desc(cgraph->nodes[i+1]), ggml_op_desc(cgraph->nodes[i+2]),
-                ggml_op_desc(cgraph->nodes[i+3]), ggml_op_desc(cgraph->nodes[i+4]),
-                (long long) x->ne[0], (long long) x->ne[1], (long long) x->ne[2], (long long) x->ne[3],
-                (int) ggml_is_contiguous(x), ggml_op_desc(x), cgraph->nodes[i+3]->src[0] ? ggml_op_desc(cgraph->nodes[i+3]->src[0]) : "-", 10);
-        }
-        // nv = 1 or 2 VIEW nodes (z_2d over the z view of qkvz gives two) between the norm and the sigmoid
-        int nv = 0;
-        while (nv < 2 && i + 2 + nv < cgraph->n_nodes && cgraph->nodes[i + 2 + nv]->op == GGML_OP_VIEW) { ++nv; }
-        const int nops = 4 + nv;
-        ggml_op ops5[6] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
-        if (nv == 1) { ops5[3] = GGML_OP_UNARY; ops5[4] = GGML_OP_MUL; }
-        const int outs5[1] = { i + nops - 1 };
-        static const bool sig_on5 = [] {
-            const char * e = getenv("GGML_SK_RMS_GATE_SIG");
-            return e == nullptr || std::atoi(e) != 0;
-        }();
-        if (sig_on5 && nv >= 1 && i + nops <= cgraph->n_nodes &&
-            cgraph->nodes[i + 2 + nv]->src[0] == cgraph->nodes[i + 1 + nv] &&
-            [&] {
-                // the VIEW nodes are skipped: ggml_can_fuse_subgraph rejects views whose view_src (qkvz) lives
-                // outside the subgraph, and they cost nothing. Check only the 4 compute nodes.
-                const int idx4[4] = { i, i + 1, i + 2 + nv, i + 3 + nv };
-                static const ggml_op ops4[4] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
-                GGML_UNUSED(ops5);
-                return ggml_can_fuse_subgraph_ext(cgraph, idx4, 4, ops4, outs5, 1);
-            }()) {
-            const ggml_tensor * rms  = node;
-            const ggml_tensor * mul  = cgraph->nodes[i + 1];
-            const ggml_tensor * sig  = cgraph->nodes[i + 2 + nv];
-            const ggml_tensor * mul2 = cgraph->nodes[i + 3 + nv];
-            const ggml_tensor * w    = ggml_cuda_sk_other(mul, rms);
-            const ggml_tensor * x    = rms->src[0];
-            const ggml_tensor * z    = sig->src[0];
-            if (w && ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID && mul2->src[0] != mul2->src[1] &&
-                ((mul2->src[0] == mul && mul2->src[1] == sig) || (mul2->src[1] == mul && mul2->src[0] == sig)) &&
-                x->ne[2] * x->ne[3] <= GGML_EXP_SK_MAX_TOKENS && x->ne[0] >= 2 && x->ne[0] <= 4096 &&
-                ggml_cuda_sk_like(x, x) && ggml_cuda_sk_like(rms, x) && ggml_cuda_sk_like(mul, x) &&
-                ggml_cuda_sk_like(mul2, x) && ggml_are_same_shape(sig, x) &&
-                z->type == GGML_TYPE_F32 && ggml_are_same_shape(z, x) && z->ne[3] == 1 &&
-                z->nb[0] == sizeof(float) && z->nb[1] % sizeof(float) == 0 && z->nb[2] % sizeof(float) == 0 &&
-                ggml_cuda_sk_weight(w, x->ne[0]) &&
-                ggml_cuda_sk_disjoint(mul2, w) && ggml_cuda_sk_alias_ok(mul2, x) && ggml_cuda_sk_disjoint(mul2, z)) {
-                static std::atomic<int64_t> n_sig5{0};
-                const int64_t n = n_sig5.fetch_add(1);
-                if ((n & (n - 1)) == 0 && n <= 4096) {
-                    GGML_LOG_WARN("f840: sk_rms_gate_sig5 #%lld ne=[%lld,%lld,%lld]%c", (long long) n,
-                        (long long) x->ne[0], (long long) x->ne[1], (long long) x->ne[2], 10);
-                }
-                ggml_cuda_op_sk_rms_gate_sig(*cuda_ctx, rms, mul, sig, mul2);
-                return nops - 1;
-            }
-        }
-    }
-#endif // GGML_EXP_SK_RMS_GATE_SIG
 #endif // GGML_EXP_SK_RMS_GATE
 
     return 0;

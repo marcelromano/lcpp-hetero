@@ -377,10 +377,6 @@ static void p906k_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     CUDA_CHECK(cudaGetLastError());
 
     // launch_fattn reads data pointers and strides from the src tensors: hand it the re-laid buffers.
-    // f847: p906k_main indexes K and V in BYTES (pair row = 2*nb21 = 1024 B, head = nb22), so both stride
-    // types are int8_t. With T_V_stride = half the V strides arrived halved: every tile read the wrong pair
-    // rows and heads >= 1 read into head 0 (incl. freed/masked cells) -> prompt attention on the MI50 depended
-    // on stale V of freed KV cells (F-847, nat-f840 rounds 3-4).
     ggml_tensor Qf = *Q;
     Qf.data = qbuf.ptr; Qf.view_src = nullptr; Qf.view_offs = 0;
     ggml_tensor Kf = *K;
@@ -391,7 +387,7 @@ static void p906k_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     Vf.nb[0] = 2; Vf.nb[1] = 512; Vf.nb[2] = Vf.nb[1]*ne11; Vf.nb[3] = Vf.nb[2]*ne12;
     ggml_tensor d2 = *dst;
     d2.src[0] = &Qf; d2.src[1] = &Kf; d2.src[2] = &Vf;
-    launch_fattn<256, NC1, NC2, int8_t, int8_t>(ctx, &d2, p906k_main<NC1, NC2, QL>, 4, 0, P906K_NB, false, false, false, false, 64);
+    launch_fattn<256, NC1, NC2, int8_t, half>(ctx, &d2, p906k_main<NC1, NC2, QL>, 4, 0, P906K_NB, false, false, false, false, 64);
 }
 #endif // GGML_USE_HIP
 
