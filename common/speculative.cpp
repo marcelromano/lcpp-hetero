@@ -3142,6 +3142,15 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
     return n_max;
 }
 
+common_speculative_type common_speculative_last_type(const common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr || seq_id < 0 || (size_t) seq_id >= spec->impl_last.size()) {
+        return COMMON_SPECULATIVE_TYPE_NONE;
+    }
+
+    const auto * impl = spec->impl_last[seq_id];
+    return impl ? impl->type : COMMON_SPECULATIVE_TYPE_NONE;
+}
+
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max) {
     const bool has_length = spec->synth_len != -1.0;
     const bool has_rates  = !spec->synth_rates.empty();

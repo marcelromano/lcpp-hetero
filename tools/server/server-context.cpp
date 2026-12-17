@@ -35,6 +35,7 @@ static const char * kv_admission_cpu_test_env(const char * name) {
 #include "sampling.h"
 #include "speculative.h"
 #include "speculative-adaptive.h"
+#include "f1052-glue.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
@@ -1598,6 +1599,18 @@ private:
                 spec_mtp_adapt_ours = true;
                 params_base.speculative.draft.n_max = std::max(params_base.speculative.draft.n_max, (int32_t) 4);
                 SRV_INF("%s", "MTP adaptive (per-slot): window=8 depth=1..4\n");
+            }
+
+            const char * f1052_ngram_env = getenv("LLAMA_F1052_NGRAM");
+            if (f1052_ngram_env && *f1052_ngram_env && !f1052::lookup_mode_known(f1052_ngram_env)) {
+                SRV_WRN("F-1052: unknown LLAMA_F1052_NGRAM=%s; lookup stays off\n", f1052_ngram_env);
+            }
+            const auto f1052_lookup = f1052::lookup_from_env(std::getenv);
+            if (f1052_lookup.enabled) {
+                f1052::lookup_apply(f1052_lookup, params_base.speculative);
+                SRV_INF("F-1052 lookup: ngram-mod n_match=%d n_min=%d n_max=%d (draft n_max=%d)\n",
+                        f1052_lookup.n_match, f1052_lookup.n_min, f1052_lookup.n_max,
+                        params_base.speculative.draft.n_max);
             }
         }
         if (server_spec_nmax_env("LLAMA_SPEC_REQUIRE_P_MIN_ZERO") > 0 && params_base.speculative.draft.p_min > 0.0f) {
@@ -6494,7 +6507,10 @@ private:
 
                 GGML_ASSERT(accepted.size() >= 1);
 
-                if (!slot.spec_is_replay && synth_probs.empty()) {
+                if (f1052::adaptive_update_allowed(
+                            common_speculative_last_type(spec.get(), slot.id),
+                            slot.spec_is_replay,
+                            !synth_probs.empty())) {
                     slot.mtp_adapt.update(n_draft, accepted.size() - 1);
                 }
 

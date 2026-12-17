@@ -29,6 +29,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
+// return the implementation that produced the draft for this sequence (nullptr -> NONE)
+enum common_speculative_type common_speculative_last_type(const common_speculative * spec, llama_seq_id seq_id);
+
 // validate and resolve the unconditional synthetic acceptance rates
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
 
